@@ -1,0 +1,676 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::VelaError;
+
+const DEFAULT_MASTER_VOLUME: f32 = 0.5;
+const DEFAULT_MAX_FPS: u32 = 60;
+const DEFAULT_OCCLUSION_FPS: u32 = 30;
+const DEFAULT_CROSSFADE_MS: u32 = 400;
+const DEFAULT_BOOST_CACHE_MAX_MB: u64 = 5120;
+const DEFAULT_GPU_PREFERENCE: &str = "auto";
+const DEFAULT_ADDONS_DIR: &str = "tools";
+const DEFAULT_CACHE_DIR: &str = "cache";
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Config {
+    pub graphics: GraphicsConfig,
+    pub performance: PerformanceConfig,
+    pub display: DisplayConfig,
+    pub audio: AudioConfig,
+    pub storage: StorageConfig,
+    pub general: GeneralConfig,
+    pub taskbar: TaskbarConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskbarStyle {
+    #[default]
+    Off,
+    Clear,
+    Blur,
+    Acrylic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskbarConfig {
+    pub style: TaskbarStyle,
+    pub tint_color: [u8; 3],
+    pub opacity: u8,
+    pub opaque_when_maximized: bool,
+}
+
+impl Default for TaskbarConfig {
+    fn default() -> Self {
+        Self {
+            style: TaskbarStyle::Off,
+            tint_color: [0, 0, 0],
+            opacity: 0,
+            opaque_when_maximized: false,
+        }
+    }
+}
+
+/// Converts `(style, tint_rgb, opacity_pct)` into `(accent_state, abgr_color)` for Win32 `ACCENT_POLICY`.
+///
+/// Packs bytes as `0xAABBGGRR` (ABGR, not ARGB). `Acrylic` clamps alpha to at least `1` to avoid
+/// solid-color glitches on certain Windows 10 builds; `Clear` allows `alpha = 0`.
+pub fn build_taskbar_accent_policy(
+    style: TaskbarStyle,
+    tint_rgb: [u8; 3],
+    opacity: u8,
+) -> (u32, u32) {
+    let clamped_pct = u32::from(opacity.min(100));
+    let mut alpha = (clamped_pct * 255 + 50) / 100;
+    let state = match style {
+        TaskbarStyle::Off => return (0, 0),
+        TaskbarStyle::Clear => 2,
+        TaskbarStyle::Blur => 3,
+        TaskbarStyle::Acrylic => {
+            if alpha == 0 {
+                alpha = 1;
+            }
+            4
+        }
+    };
+    let r = u32::from(tint_rgb[0]);
+    let g = u32::from(tint_rgb[1]);
+    let b = u32::from(tint_rgb[2]);
+    let abgr = (alpha << 24) | (b << 16) | (g << 8) | r;
+    (state, abgr)
+}
+
+/// Returns the effective taskbar style for a monitor given whether a maximized window covers it.
+pub fn resolve_monitor_taskbar_style(config: &TaskbarConfig, has_maximized: bool) -> TaskbarStyle {
+    if config.style == TaskbarStyle::Off || (config.opaque_when_maximized && has_maximized) {
+        TaskbarStyle::Off
+    } else {
+        config.style
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RendererBackend {
+    #[default]
+    Auto,
+    Dx12,
+    Vulkan,
+    Gl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareTier {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GraphicsConfig {
+    pub renderer: RendererBackend,
+    pub gpu_preference: String,
+    pub cached_probe: Option<CachedProbe>,
+}
+
+impl Default for GraphicsConfig {
+    fn default() -> Self {
+        Self {
+            renderer: RendererBackend::default(),
+            gpu_preference: DEFAULT_GPU_PREFERENCE.to_string(),
+            cached_probe: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CachedProbe {
+    pub resolved_backend: String,
+    pub adapter_name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver_info: String,
+    pub tier: HardwareTier,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseMode {
+    #[default]
+    Auto,
+    Soft,
+    Deep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HwAccelMode {
+    #[default]
+    Auto,
+    D3d11va,
+    Sw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoBackendMode {
+    #[default]
+    Auto,
+    NativeMf,
+    Ffmpeg,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceConfig {
+    pub pause_mode: PauseMode,
+    pub adaptive_fps: bool,
+    pub max_fps: u32,
+    pub battery_pause: bool,
+    pub battery_saver_pause: bool,
+    pub process_blacklist: Vec<String>,
+    pub occlusion_fps: u32,
+    pub hwaccel_mode: HwAccelMode,
+    pub video_backend: VideoBackendMode,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            pause_mode: PauseMode::default(),
+            adaptive_fps: true,
+            max_fps: DEFAULT_MAX_FPS,
+            battery_pause: true,
+            battery_saver_pause: true,
+            process_blacklist: Vec::new(),
+            occlusion_fps: DEFAULT_OCCLUSION_FPS,
+            hwaccel_mode: HwAccelMode::default(),
+            video_backend: VideoBackendMode::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayMode {
+    #[default]
+    PerMonitor,
+    Clone,
+    Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FitMode {
+    #[default]
+    Fill,
+    Fit,
+    Stretch,
+    Center,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayConfig {
+    pub mode: DisplayMode,
+    pub fit_mode: FitMode,
+    pub crossfade_ms: u32,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            mode: DisplayMode::default(),
+            fit_mode: FitMode::default(),
+            crossfade_ms: DEFAULT_CROSSFADE_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub master_volume: f32,
+    pub muted: bool,
+    pub auto_mute_fullscreen: bool,
+    pub auto_mute_other_audio: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            master_volume: DEFAULT_MASTER_VOLUME,
+            muted: false,
+            auto_mute_fullscreen: true,
+            auto_mute_other_audio: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    pub portable_mode: bool,
+    pub auto_setup_addons: bool,
+    pub boost_cache_max_mb: u64,
+    pub addons_dir: String,
+    pub cache_dir: String,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            portable_mode: false,
+            auto_setup_addons: false,
+            boost_cache_max_mb: DEFAULT_BOOST_CACHE_MAX_MB,
+            addons_dir: DEFAULT_ADDONS_DIR.to_string(),
+            cache_dir: DEFAULT_CACHE_DIR.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    En,
+    Vi,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub language: Language,
+    pub theme: UiTheme,
+    pub start_with_windows: bool,
+    pub check_updates: bool,
+    pub tray_hotkeys: BTreeMap<String, String>,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            language: Language::default(),
+            theme: UiTheme::default(),
+            start_with_windows: false,
+            check_updates: true,
+            tray_hotkeys: BTreeMap::new(),
+        }
+    }
+}
+
+impl Config {
+    /// Clamps numeric bounds and normalizes string fields in place.
+    pub fn normalize(&mut self) {
+        if self.audio.master_volume.is_finite() {
+            self.audio.master_volume = self.audio.master_volume.clamp(0.0, 1.0);
+        } else {
+            self.audio.master_volume = DEFAULT_MASTER_VOLUME;
+        }
+
+        if self.performance.occlusion_fps < 1 {
+            self.performance.occlusion_fps = 1;
+        }
+        self.performance.occlusion_fps = self.performance.occlusion_fps.clamp(1, 120);
+        self.performance.max_fps = self.performance.max_fps.min(240);
+        self.display.crossfade_ms = self.display.crossfade_ms.min(5000);
+        self.taskbar.opacity = self.taskbar.opacity.min(100);
+
+        let mut seen = HashSet::new();
+        let mut cleaned = Vec::with_capacity(self.performance.process_blacklist.len());
+        for entry in self.performance.process_blacklist.drain(..) {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                cleaned.push(trimmed.to_string());
+            }
+        }
+        self.performance.process_blacklist = cleaned;
+
+        let gpu_pref = self.graphics.gpu_preference.trim();
+        self.graphics.gpu_preference = if gpu_pref.is_empty() {
+            DEFAULT_GPU_PREFERENCE.to_string()
+        } else {
+            gpu_pref.to_string()
+        };
+
+        let addons_dir = self.storage.addons_dir.trim();
+        self.storage.addons_dir = if addons_dir.is_empty() {
+            DEFAULT_ADDONS_DIR.to_string()
+        } else {
+            addons_dir.to_string()
+        };
+
+        let cache_dir = self.storage.cache_dir.trim();
+        self.storage.cache_dir = if cache_dir.is_empty() {
+            DEFAULT_CACHE_DIR.to_string()
+        } else {
+            cache_dir.to_string()
+        };
+    }
+}
+
+/// Loads `config.toml`, returning `Config::default()` if the file does not exist yet.
+pub fn load_config(path: &Path) -> Result<Config, VelaError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Config::default()),
+        Err(source) => {
+            return Err(VelaError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let mut config: Config = toml::from_str(&raw).map_err(|source| VelaError::ConfigParse {
+        path: path.to_path_buf(),
+        source: Box::new(source),
+    })?;
+    config.normalize();
+    Ok(config)
+}
+
+/// Atomically writes `config.toml` via a sibling temporary file, flush, and rename.
+pub fn save_config(path: &Path, config: &Config) -> Result<(), VelaError> {
+    let mut normalized = config.clone();
+    normalized.normalize();
+    let serialized = toml::to_string_pretty(&normalized)
+        .map_err(|source| VelaError::ConfigSerialize { source })?;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|source| VelaError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+
+    let tmp_path = build_temp_path(path);
+    write_and_sync(&tmp_path, serialized.as_bytes())?;
+
+    if let Err(source) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VelaError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+
+    Ok(())
+}
+
+fn build_temp_path(target: &Path) -> PathBuf {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.toml".to_string());
+    let tmp_name = format!("{file_name}.tmp.{}.{seq}", std::process::id());
+    match target.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    }
+}
+
+fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), VelaError> {
+    let result = (|| -> std::io::Result<()> {
+        let mut file = File::create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(source) = result {
+        let _ = fs::remove_file(path);
+        return Err(VelaError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "vela_core_config_test_{label}_{}_{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn round_trip_preserves_all_fields() {
+        let temp = TempDir::new("round_trip");
+        let cfg_path = temp.path().join("nested").join("config.toml");
+
+        let mut expected = Config::default();
+        expected.graphics.renderer = RendererBackend::Vulkan;
+        expected.graphics.gpu_preference = "high_performance".to_string();
+        expected.graphics.cached_probe = Some(CachedProbe {
+            resolved_backend: "vulkan".to_string(),
+            adapter_name: "RTX Test".to_string(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            driver_info: "560.94".to_string(),
+            tier: HardwareTier::High,
+        });
+        expected.performance.pause_mode = PauseMode::Deep;
+        expected.performance.adaptive_fps = false;
+        expected.performance.max_fps = 144;
+        expected.performance.battery_pause = false;
+        expected.performance.battery_saver_pause = false;
+        expected.performance.process_blacklist = vec!["game.exe".to_string()];
+        expected.performance.occlusion_fps = 24;
+        expected.display.mode = DisplayMode::Clone;
+        expected.display.fit_mode = FitMode::Fit;
+        expected.display.crossfade_ms = 600;
+        expected.audio.master_volume = 0.75;
+        expected.audio.muted = true;
+        expected.audio.auto_mute_fullscreen = false;
+        expected.audio.auto_mute_other_audio = false;
+        expected.storage.portable_mode = true;
+        expected.storage.auto_setup_addons = false;
+        expected.storage.boost_cache_max_mb = 2048;
+        expected.storage.addons_dir = "custom_tools".to_string();
+        expected.storage.cache_dir = "custom_cache".to_string();
+        expected.general.language = Language::Vi;
+        expected.general.start_with_windows = true;
+        expected.general.check_updates = false;
+        expected
+            .general
+            .tray_hotkeys
+            .insert("pause".to_string(), "Ctrl+Alt+P".to_string());
+
+        save_config(&cfg_path, &expected).unwrap();
+        let loaded = load_config(&cfg_path).unwrap();
+        assert_eq!(loaded, expected);
+    }
+
+    #[test]
+    fn missing_fields_fallback_to_defaults() {
+        let temp = TempDir::new("partial");
+        let cfg_path = temp.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "[audio]\nmaster_volume = 0.25\n[general]\nlanguage = \"vi\"\n",
+        )
+        .unwrap();
+
+        let loaded = load_config(&cfg_path).unwrap();
+        let defaults = Config::default();
+        assert_eq!(loaded.audio.master_volume, 0.25);
+        assert_eq!(loaded.general.language, Language::Vi);
+        assert_eq!(loaded.graphics, defaults.graphics);
+        assert_eq!(loaded.performance, defaults.performance);
+        assert_eq!(loaded.display, defaults.display);
+        assert_eq!(loaded.storage, defaults.storage);
+        assert!(loaded.general.check_updates);
+    }
+
+    #[test]
+    fn missing_file_returns_default() {
+        let temp = TempDir::new("missing");
+        let cfg_path = temp.path().join("does_not_exist.toml");
+
+        let loaded = load_config(&cfg_path).unwrap();
+        assert_eq!(loaded, Config::default());
+    }
+
+    #[test]
+    fn corrupt_toml_returns_parse_error() {
+        let temp = TempDir::new("corrupt");
+        let cfg_path = temp.path().join("config.toml");
+        fs::write(&cfg_path, "[graphics\nrenderer = ???").unwrap();
+
+        let err = load_config(&cfg_path).unwrap_err();
+        assert!(matches!(err, VelaError::ConfigParse { .. }));
+    }
+
+    #[test]
+    fn clamps_and_normalizes_out_of_bounds_values() {
+        let mut cfg = Config::default();
+        cfg.audio.master_volume = 2.5;
+        cfg.performance.occlusion_fps = 0;
+        cfg.performance.process_blacklist = vec![
+            "  game.exe  ".to_string(),
+            "".to_string(),
+            "   ".to_string(),
+            "GAME.EXE".to_string(),
+            "editor.exe".to_string(),
+        ];
+        cfg.graphics.gpu_preference = "   ".to_string();
+        cfg.storage.addons_dir = "".to_string();
+        cfg.storage.cache_dir = "  ".to_string();
+
+        cfg.normalize();
+
+        assert_eq!(cfg.audio.master_volume, 1.0);
+        assert_eq!(cfg.performance.occlusion_fps, 1);
+        assert_eq!(
+            cfg.performance.process_blacklist,
+            vec!["game.exe".to_string(), "editor.exe".to_string()]
+        );
+        assert_eq!(cfg.graphics.gpu_preference, "auto");
+        assert_eq!(cfg.storage.addons_dir, "tools");
+        assert_eq!(cfg.storage.cache_dir, "cache");
+
+        cfg.audio.master_volume = -0.4;
+        cfg.normalize();
+        assert_eq!(cfg.audio.master_volume, 0.0);
+
+        cfg.audio.master_volume = f32::NAN;
+        cfg.normalize();
+        assert_eq!(cfg.audio.master_volume, DEFAULT_MASTER_VOLUME);
+    }
+
+    #[test]
+    fn save_config_overwrites_cleanly_on_second_save() {
+        let temp = TempDir::new("overwrite");
+        let cfg_path = temp.path().join("config.toml");
+
+        let mut first = Config::default();
+        first.performance.max_fps = 60;
+        save_config(&cfg_path, &first).unwrap();
+
+        let mut second = Config::default();
+        second.performance.max_fps = 120;
+        second.audio.master_volume = 0.9;
+        save_config(&cfg_path, &second).unwrap();
+
+        let loaded = load_config(&cfg_path).unwrap();
+        assert_eq!(loaded, second);
+
+        let entries: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml".to_string()]);
+    }
+
+    #[test]
+    fn taskbar_config_backwards_compat_clamp_and_abgr_accent_policy() {
+        let temp = TempDir::new("taskbar_compat");
+        let cfg_path = temp.path().join("config.toml");
+        fs::write(&cfg_path, "[display]\nfit_mode = \"fill\"\n").unwrap();
+        let loaded = load_config(&cfg_path).unwrap();
+        assert_eq!(loaded.taskbar, TaskbarConfig::default());
+        assert_eq!(loaded.taskbar.style, TaskbarStyle::Off);
+
+        let mut cfg = loaded;
+        cfg.taskbar.style = TaskbarStyle::Acrylic;
+        cfg.taskbar.tint_color = [0x11, 0x22, 0x33];
+        cfg.taskbar.opacity = 250;
+        cfg.taskbar.opaque_when_maximized = true;
+        cfg.normalize();
+        assert_eq!(cfg.taskbar.opacity, 100);
+        assert_eq!(
+            resolve_monitor_taskbar_style(&cfg.taskbar, true),
+            TaskbarStyle::Off
+        );
+        assert_eq!(
+            resolve_monitor_taskbar_style(&cfg.taskbar, false),
+            TaskbarStyle::Acrylic
+        );
+
+        assert_eq!(
+            build_taskbar_accent_policy(TaskbarStyle::Off, [0xAA, 0xBB, 0xCC], 50),
+            (0, 0)
+        );
+        assert_eq!(
+            build_taskbar_accent_policy(TaskbarStyle::Clear, [0, 0, 0], 0),
+            (2, 0x0000_0000)
+        );
+        assert_eq!(
+            build_taskbar_accent_policy(TaskbarStyle::Blur, [0x11, 0x22, 0x33], 100),
+            (3, 0xFF33_2211)
+        );
+        assert_eq!(
+            build_taskbar_accent_policy(TaskbarStyle::Acrylic, [0x11, 0x22, 0x33], 0),
+            (4, 0x0133_2211)
+        );
+    }
+}

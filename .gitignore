@@ -1,0 +1,45 @@
+# Rust build outputs
+/target/
+
+# Local portable packages & user test runtime data
+/dist/
+/test/
+/cache/
+/library/
+/tools/
+/addons/
+/logs/
+
+# Local runtime state & secrets
+config.toml
+library.json
+playlists.json
+crash_state.json
+crash_guard.json
+original_wallpaper.txt
+portable.flag
+.env
+.env.*
+
+# Packaged binaries & temp artifacts
+*.exe
+*.dll
+*.pdb
+*.tmp
+*.bak
+*.vela
+*.log
+
+# Unrelated local bridge tooling in workspace root
+/bridge-server/
+/chrome-extension/
+/AGENT_RULES.md
+/BRIDGE_SPEC.md
+/PROMPT_MASTER.md
+
+# Node / IDE / OS
+node_modules/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

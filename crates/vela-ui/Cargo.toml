@@ -1,0 +1,21 @@
+[package]
+name = "vela-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+single-file-portable = ["dep:vela-engine"]
+
+[dependencies]
+vela-core.workspace = true
+vela-engine = { path = "../vela-engine", optional = true }
+eframe.workspace = true
+image.workspace = true
+rfd.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

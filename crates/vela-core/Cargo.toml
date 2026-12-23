@@ -1,0 +1,20 @@
+[package]
+name = "vela-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+ureq.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+
+[lints]
+workspace = true

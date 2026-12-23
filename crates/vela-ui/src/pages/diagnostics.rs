@@ -1,0 +1,168 @@
+use eframe::egui;
+#[cfg(test)]
+use vela_core::ipc::IpcRequest;
+
+use crate::state::UiState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticAction {
+    ClearPreviewCache,
+    ClearBoostCache,
+    RestoreWallpaper,
+    ExportSystemReport,
+    CheckUpdatesNow,
+}
+
+impl DiagnosticAction {
+    #[cfg(test)]
+    pub fn to_ipc_request(self) -> Option<IpcRequest> {
+        match self {
+            Self::RestoreWallpaper => Some(IpcRequest::RestoreDefaultWallpaper),
+            Self::ClearPreviewCache
+            | Self::ClearBoostCache
+            | Self::ExportSystemReport
+            | Self::CheckUpdatesNow => None,
+        }
+    }
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::ClearPreviewCache => "diagnostics.clear_preview_cache",
+            Self::ClearBoostCache => "diagnostics.clear_boost_cache",
+            Self::RestoreWallpaper => "diagnostics.restore_wallpaper",
+            Self::ExportSystemReport => "diagnostics.export_report",
+            Self::CheckUpdatesNow => "diagnostics.check_now",
+        }
+    }
+}
+
+pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
+    ui.heading(state.catalog.t("diagnostics.title"));
+    ui.add_space(8.0);
+    let backend_label = state
+        .engine_active_backend
+        .as_deref()
+        .unwrap_or_else(|| state.catalog.t("diagnostics.offline"));
+    ui.horizontal(|ui| {
+        ui.label(state.catalog.t("diagnostics.active_backend"));
+        ui.monospace(backend_label);
+    });
+    ui.add_space(10.0);
+
+    if ui
+        .button(
+            state
+                .catalog
+                .t(DiagnosticAction::ClearPreviewCache.i18n_key()),
+        )
+        .clicked()
+    {
+        let dir = state.preview_cache_dir();
+        state.clear_cache_dir(&dir);
+    }
+
+    if ui
+        .button(
+            state
+                .catalog
+                .t(DiagnosticAction::ClearBoostCache.i18n_key()),
+        )
+        .clicked()
+    {
+        let dir = state.boost_cache_dir();
+        state.clear_cache_dir(&dir);
+    }
+
+    if ui
+        .button(
+            state
+                .catalog
+                .t(DiagnosticAction::RestoreWallpaper.i18n_key()),
+        )
+        .clicked()
+    {
+        state.restore_windows_wallpaper();
+    }
+
+    if ui
+        .button(
+            state
+                .catalog
+                .t(DiagnosticAction::ExportSystemReport.i18n_key()),
+        )
+        .clicked()
+    {
+        if let Some(dest) = rfd::FileDialog::new()
+            .add_filter(state.catalog.t("diagnostics.report_json"), &["json"])
+            .add_filter(state.catalog.t("diagnostics.report_txt"), &["txt"])
+            .set_file_name("vela-system-report.json")
+            .save_file()
+        {
+            if let Err(err) = state.save_system_report(&dest) {
+                state.set_status(err, true);
+            }
+        }
+    }
+
+    ui.separator();
+    let updates_enabled = crate::state::RELEASE_REPO_URL.is_some();
+    if ui
+        .add_enabled(
+            updates_enabled,
+            egui::Checkbox::new(
+                &mut state.config.general.check_updates,
+                state.catalog.t("diagnostics.check_updates_toggle"),
+            ),
+        )
+        .changed()
+    {
+        state.save_settings();
+    }
+    if ui
+        .add_enabled(
+            updates_enabled,
+            egui::Button::new(
+                state
+                    .catalog
+                    .t(DiagnosticAction::CheckUpdatesNow.i18n_key()),
+            ),
+        )
+        .clicked()
+    {
+        state.check_updates_now();
+    }
+    if !updates_enabled {
+        ui.small(state.catalog.t("diagnostics.updates_unconfigured"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vela_core::config::Language;
+    use vela_core::i18n::Catalog;
+
+    use super::*;
+
+    #[test]
+    fn maps_diagnostic_actions_to_ipc_and_i18n_keys() {
+        assert_eq!(
+            DiagnosticAction::RestoreWallpaper.to_ipc_request(),
+            Some(IpcRequest::RestoreDefaultWallpaper)
+        );
+        assert_eq!(DiagnosticAction::ExportSystemReport.to_ipc_request(), None);
+        assert_eq!(DiagnosticAction::ClearBoostCache.to_ipc_request(), None);
+
+        let en = Catalog::load_default(Language::En).unwrap();
+        let vi = Catalog::load_default(Language::Vi).unwrap();
+        for action in [
+            DiagnosticAction::ClearPreviewCache,
+            DiagnosticAction::ClearBoostCache,
+            DiagnosticAction::RestoreWallpaper,
+            DiagnosticAction::ExportSystemReport,
+            DiagnosticAction::CheckUpdatesNow,
+        ] {
+            assert_ne!(en.t(action.i18n_key()), action.i18n_key());
+            assert_ne!(vi.t(action.i18n_key()), action.i18n_key());
+        }
+    }
+}

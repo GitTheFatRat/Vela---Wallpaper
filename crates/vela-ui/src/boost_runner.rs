@@ -1,0 +1,989 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use vela_core::addons::{
+    default_runtime_specs, find_bundled_rife_model_dir, find_system_binary_with_mode,
+    local_addon_path, parse_ffmpeg_fps_line, parse_video_dimensions_from_stderr,
+    resolve_ffmpeg_exe_for_mode, resolve_ffprobe_exe_for_mode,
+};
+use vela_core::boost::{
+    boost_overall_progress, build_ffmpeg_encode_args_with_filters, build_ffmpeg_extract_args,
+    build_rife_plan_args, compute_boost_plan, compute_safe_encode_fps,
+    estimate_boost_plan_disk_bytes, parse_ffmpeg_duration_secs, stage_fraction_by_count,
+    BoostOutputResolution, BoostPlan, BoostSharpen, BoostStage, FfmpegProgressState, TargetFpsMode,
+    VIDEO_ENCODER_FALLBACK_CHAIN,
+};
+use vela_core::diagnostics::redact_personal_paths;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(150);
+const MAX_STDERR_LINES: usize = 20;
+
+static BOOST_WORK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Returns Win32 process creation flags used for every Boost/probe subprocess.
+pub fn hidden_creation_flags() -> u32 {
+    #[cfg(windows)]
+    {
+        CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BoostSourceMeta {
+    pub source_path: PathBuf,
+    pub meta: Result<((u32, u32), u32, f64), String>,
+    pub free_disk_bytes: Option<u64>,
+}
+
+struct ActiveWorkerGuard(Arc<AtomicBool>);
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub fn next_work_dir_name(stamp_ms: u128) -> String {
+    let seq = BOOST_WORK_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("work-{stamp_ms}-{}-{seq}", std::process::id())
+}
+
+/// Queries available free disk bytes for the volume containing `path` (or its nearest existing ancestor).
+pub fn query_free_disk_bytes(path: &Path) -> Option<u64> {
+    let probe_path = path
+        .ancestors()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($env:VELA_DISK_PATH)).AvailableFreeSpace",
+        ]);
+        cmd.env("VELA_DISK_PATH", probe_path);
+        configure_hidden(&mut cmd, true);
+        let output = cmd.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = probe_path;
+        None
+    }
+}
+
+/// Spawns a lightweight background probe for Boost FPS source dimensions/fps/duration and free disk space.
+pub fn spawn_boost_meta_probe(
+    addons_dir: PathBuf,
+    cache_dir: PathBuf,
+    source_path: PathBuf,
+    portable: bool,
+    tx: Sender<BoostSourceMeta>,
+) {
+    thread::spawn(move || {
+        let free_disk_bytes = query_free_disk_bytes(&cache_dir);
+        let meta = match resolve_ffmpeg_exe_for_mode(&addons_dir, portable) {
+            Some(ffmpeg) => {
+                let ffprobe = resolve_ffprobe_exe_for_mode(&addons_dir, portable);
+                probe_video_meta(&ffmpeg, ffprobe.as_deref(), &source_path)
+            }
+            None => Err("ffmpeg not found in tools/ or PATH".to_string()),
+        };
+        let _ = tx.send(BoostSourceMeta {
+            source_path,
+            meta,
+            free_disk_bytes,
+        });
+    });
+}
+
+#[derive(Debug, Clone)]
+pub enum BoostEvent {
+    Progress {
+        stage: BoostStage,
+        overall: f32,
+        detail: String,
+    },
+    Completed {
+        output_path: PathBuf,
+    },
+    Cancelled,
+    Failed {
+        stage: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct BoostRunRequest {
+    pub addons_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub source_path: PathBuf,
+    pub target_mode: TargetFpsMode,
+    pub output_res: BoostOutputResolution,
+    pub sharpen: BoostSharpen,
+    pub display_size: (u32, u32),
+    pub is_igpu: bool,
+    pub vram_mb: Option<u64>,
+    pub max_cache_bytes: u64,
+    pub portable: bool,
+    pub username_hint: Option<String>,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn configure_hidden(cmd: &mut Command, pipe_stdout: bool) {
+    cmd.stdin(Stdio::null())
+        .stdout(if pipe_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(hidden_creation_flags());
+    }
+}
+
+fn resolve_rife_exe(addons_dir: &Path, portable: bool) -> Option<PathBuf> {
+    let spec = default_runtime_specs().into_iter().nth(1)?;
+    if let Some(local) = local_addon_path(addons_dir, &spec) {
+        return Some(local);
+    }
+    find_system_binary_with_mode(&spec.system_exe_name, portable)
+}
+
+fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) -> JoinHandle<Vec<String>> {
+    thread::spawn(move || {
+        let mut tail = VecDeque::with_capacity(MAX_STDERR_LINES);
+        let Some(stream) = stderr else {
+            return Vec::new();
+        };
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            if tail.len() >= MAX_STDERR_LINES {
+                tail.pop_front();
+            }
+            tail.push_back(line);
+        }
+        tail.into_iter().collect()
+    })
+}
+
+fn spawn_progress_drain(
+    stdout: Option<std::process::ChildStdout>,
+    progress: Arc<Mutex<FfmpegProgressState>>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let Some(stream) = stdout else {
+            return;
+        };
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            if let Ok(mut st) = progress.lock() {
+                st.apply_line(&line);
+            }
+        }
+    })
+}
+
+fn format_redacted_tail(lines: &[String], username_hint: Option<&str>) -> String {
+    let joined = lines
+        .iter()
+        .rev()
+        .take(5)
+        .rev()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let clean = redact_personal_paths(&joined, username_hint);
+    let total_chars = clean.chars().count();
+    if total_chars > 360 {
+        clean.chars().skip(total_chars - 360).collect()
+    } else {
+        clean
+    }
+}
+
+enum CmdOutcome {
+    Finished,
+    Cancelled,
+    Failed(String),
+}
+
+fn kill_and_wait(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cancellable(
+    exe: &Path,
+    args: &[String],
+    pipe_progress: bool,
+    cancel: &AtomicBool,
+    username_hint: Option<&str>,
+    mut on_tick: impl FnMut(Option<FfmpegProgressState>),
+) -> CmdOutcome {
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    configure_hidden(&mut cmd, pipe_progress);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return CmdOutcome::Failed(redact_personal_paths(
+                &format!("failed spawning {}: {err}", exe.display()),
+                username_hint,
+            ));
+        }
+    };
+
+    let stderr_handle = spawn_stderr_drain(child.stderr.take());
+    let progress_state = Arc::new(Mutex::new(FfmpegProgressState::default()));
+    let stdout_handle = pipe_progress.then(|| {
+        let st = Arc::clone(&progress_state);
+        spawn_progress_drain(child.stdout.take(), st)
+    });
+
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            kill_and_wait(&mut child);
+            let _ = stderr_handle.join();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            return CmdOutcome::Cancelled;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                    last_emit = Instant::now();
+                    let snap = pipe_progress
+                        .then(|| progress_state.lock().ok().map(|s| *s))
+                        .flatten();
+                    on_tick(snap);
+                }
+                thread::sleep(POLL_INTERVAL);
+            }
+            Err(err) => {
+                kill_and_wait(&mut child);
+                break Err(err.to_string());
+            }
+        }
+    };
+
+    let stderr_tail = stderr_handle.join().unwrap_or_default();
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
+    match status {
+        Ok(exit) if exit.success() => CmdOutcome::Finished,
+        Ok(exit) => {
+            let tail = format_redacted_tail(&stderr_tail, username_hint);
+            if tail.is_empty() {
+                CmdOutcome::Failed(format!("exit status {exit}"))
+            } else {
+                CmdOutcome::Failed(format!("exit status {exit}: {tail}"))
+            }
+        }
+        Err(err) => CmdOutcome::Failed(redact_personal_paths(&err, username_hint)),
+    }
+}
+
+fn count_image_files(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry.path().extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("png")
+                    || ext.eq_ignore_ascii_case("jpg")
+                    || ext.eq_ignore_ascii_case("webp")
+            })
+        })
+        .count() as u64
+}
+
+pub type RawVideoMeta = ((u32, u32), Option<u32>, f64);
+
+pub fn parse_video_meta_from_stderr(stderr: &str) -> Result<RawVideoMeta, String> {
+    let dims = parse_video_dimensions_from_stderr(stderr)
+        .ok_or_else(|| "no valid video stream found in source file".to_string())?;
+    let fps = parse_ffmpeg_fps_line(stderr);
+    let duration_secs = parse_ffmpeg_duration_secs(stderr).unwrap_or(0.0);
+    Ok((dims, fps, duration_secs))
+}
+
+fn probe_video_meta(
+    ffmpeg: &Path,
+    ffprobe: Option<&Path>,
+    source: &Path,
+) -> Result<((u32, u32), u32, f64), String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-hide_banner", "-i"]).arg(source);
+    configure_hidden(&mut cmd, false);
+    let output = cmd
+        .output()
+        .map_err(|err| format!("failed running ffmpeg probe: {err}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (dims, mut fps, duration_secs) = parse_video_meta_from_stderr(&stderr)?;
+    if fps.is_none() {
+        if let Some(probe) = ffprobe {
+            let mut pcmd = Command::new(probe);
+            pcmd.args(vela_core::addons::build_ffprobe_fps_args(source));
+            configure_hidden(&mut pcmd, true);
+            if let Ok(out) = pcmd.output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                fps = text.lines().find_map(vela_core::addons::parse_fps_rational);
+            }
+        }
+    }
+    let valid_fps = fps
+        .filter(|&f| f > 0)
+        .ok_or_else(|| "unable to determine source video frame rate".to_string())?;
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return Err("unable to determine source video duration".to_string());
+    }
+    Ok((dims, valid_fps, duration_secs))
+}
+
+fn probe_ffmpeg_capability(ffmpeg: &Path, args: &[&str], needles: &[&str]) -> Vec<String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(args);
+    configure_hidden(&mut cmd, true);
+    let Ok(output) = cmd.output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    needles
+        .iter()
+        .filter(|needle| {
+            text.lines()
+                .any(|line| line.split_whitespace().any(|tok| tok == **needle))
+        })
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn send_progress(tx: &Sender<BoostEvent>, stage: BoostStage, frac: f32, detail: String) {
+    let _ = tx.send(BoostEvent::Progress {
+        stage,
+        overall: boost_overall_progress(stage, frac),
+        detail,
+    });
+}
+
+fn compute_encode_fps(plan: &BoostPlan) -> u32 {
+    if let Some(target_fps) = plan.post_fps_filter {
+        let mut mult = 2u32;
+        while plan.source_fps.saturating_mul(mult) < target_fps && mult < 16 {
+            mult *= 2;
+        }
+        plan.source_fps.saturating_mul(mult)
+    } else {
+        plan.target_fps
+    }
+}
+
+struct BoostCtx<'a> {
+    ffmpeg: &'a Path,
+    rife: &'a Path,
+    model_dir: &'a Path,
+    source: &'a Path,
+    frames_in: &'a Path,
+    frames_out: &'a Path,
+    duration_secs: f64,
+    cancel: &'a AtomicBool,
+    username: Option<&'a str>,
+    tx: &'a Sender<BoostEvent>,
+}
+
+pub fn compute_encode_target_frames(plan: &BoostPlan, duration_secs: f64) -> u64 {
+    if let Some(target_fps) = plan.post_fps_filter {
+        if duration_secs.is_finite() && duration_secs > 0.0 {
+            return (duration_secs * f64::from(target_fps)).round().max(1.0) as u64;
+        }
+        let encode_fps = compute_encode_fps(plan).max(1);
+        return ((plan.rife_target_frames as f64) * (f64::from(target_fps) / f64::from(encode_fps)))
+            .round()
+            .max(1.0) as u64;
+    }
+    plan.rife_target_frames.max(1)
+}
+
+fn check_boost_disk_space(boost_root: &Path, plan: &BoostPlan) -> Result<(), String> {
+    let required_bytes = estimate_boost_plan_disk_bytes(plan);
+    if let Some(free_bytes) = query_free_disk_bytes(boost_root) {
+        if free_bytes < required_bytes {
+            let need_gb = required_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            let free_gb = free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            return Err(format!(
+                "insufficient disk space (need {need_gb:.2} GB, have {free_gb:.2} GB)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn run_encode_with_fallback(
+    ctx: &BoostCtx<'_>,
+    temp_out: &Path,
+    plan: &BoostPlan,
+    sharpen: BoostSharpen,
+    has_cas: bool,
+) -> CmdOutcome {
+    let target_frames = compute_encode_target_frames(plan, ctx.duration_secs);
+    let available = probe_ffmpeg_capability(
+        ctx.ffmpeg,
+        &["-nostdin", "-hide_banner", "-encoders"],
+        &VIDEO_ENCODER_FALLBACK_CHAIN,
+    );
+    let mut chain: Vec<String> = VIDEO_ENCODER_FALLBACK_CHAIN
+        .iter()
+        .filter(|enc| available.iter().any(|a| a == *enc))
+        .map(|s| (*s).to_string())
+        .collect();
+    if chain.is_empty() {
+        chain.push("libx264".to_string());
+    }
+
+    let pattern = ctx.frames_out.join("%08d.png");
+    let actual_out = count_image_files(ctx.frames_out);
+    let encode_fps =
+        compute_safe_encode_fps(actual_out, ctx.duration_secs, compute_encode_fps(plan));
+    let mut last_err = String::new();
+    for encoder in chain {
+        let args = build_ffmpeg_encode_args_with_filters(
+            &pattern,
+            temp_out,
+            encode_fps,
+            &encoder,
+            sharpen,
+            has_cas,
+            plan.post_fps_filter,
+        );
+        let outcome = run_cancellable(ctx.ffmpeg, &args, true, ctx.cancel, ctx.username, |snap| {
+            let frac = snap
+                .map(|s| s.fraction(target_frames, ctx.duration_secs))
+                .unwrap_or(0.0);
+            let frame_now = snap.and_then(|s| s.frame).unwrap_or(0);
+            send_progress(
+                ctx.tx,
+                BoostStage::Encode,
+                frac,
+                format!("{frame_now}/{target_frames} ({encoder})"),
+            );
+        });
+        match outcome {
+            CmdOutcome::Finished => return CmdOutcome::Finished,
+            CmdOutcome::Cancelled => return CmdOutcome::Cancelled,
+            CmdOutcome::Failed(reason) => {
+                last_err = reason;
+            }
+        }
+    }
+    CmdOutcome::Failed(last_err)
+}
+
+fn prepare_boost_paths(
+    req: &BoostRunRequest,
+) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
+    if !req.source_path.is_file() {
+        return Err("source video file does not exist".to_string());
+    }
+    let ffmpeg = resolve_ffmpeg_exe_for_mode(&req.addons_dir, req.portable)
+        .ok_or_else(|| "ffmpeg not found in tools/ or PATH".to_string())?;
+    let rife = resolve_rife_exe(&req.addons_dir, req.portable)
+        .ok_or_else(|| "rife-ncnn-vulkan not found in tools/ or PATH".to_string())?;
+    let rife_root = rife
+        .parent()
+        .ok_or_else(|| "invalid rife-ncnn-vulkan directory".to_string())?
+        .to_path_buf();
+    let model_name = find_bundled_rife_model_dir(&rife_root)
+        .ok_or_else(|| "no valid rife model folder (flownet.param) found".to_string())?;
+    let model_dir = rife_root.join(model_name);
+    Ok((ffmpeg, rife, model_dir, rife_root))
+}
+
+fn run_extract_stage(
+    ctx: &BoostCtx<'_>,
+    plan: &BoostPlan,
+    est_src_frames: u64,
+) -> Result<u64, CmdOutcome> {
+    let args = build_ffmpeg_extract_args(
+        ctx.source,
+        &ctx.frames_in.join("%08d.png"),
+        plan.output_size,
+    );
+    send_progress(
+        ctx.tx,
+        BoostStage::Extract,
+        0.0,
+        format!("0/{est_src_frames} frames"),
+    );
+    let outcome = run_cancellable(ctx.ffmpeg, &args, true, ctx.cancel, ctx.username, |snap| {
+        let frac = snap
+            .map(|s| s.fraction(est_src_frames, ctx.duration_secs))
+            .filter(|f| *f > 0.0)
+            .unwrap_or_else(|| {
+                stage_fraction_by_count(count_image_files(ctx.frames_in), est_src_frames)
+            });
+        let done = snap
+            .and_then(|s| s.frame)
+            .unwrap_or_else(|| count_image_files(ctx.frames_in));
+        send_progress(
+            ctx.tx,
+            BoostStage::Extract,
+            frac,
+            format!("{done}/{est_src_frames} frames"),
+        );
+    });
+    match outcome {
+        CmdOutcome::Finished => {
+            let actual_in = count_image_files(ctx.frames_in);
+            if actual_in == 0 {
+                Err(CmdOutcome::Failed(
+                    "ffmpeg produced zero frames".to_string(),
+                ))
+            } else {
+                Ok(actual_in)
+            }
+        }
+        other => Err(other),
+    }
+}
+
+fn recompute_target_frames(plan: &BoostPlan, actual_in: u64) -> u64 {
+    if plan.rife_supports_arbitrary_n {
+        ((actual_in as f64) * (f64::from(plan.target_fps) / f64::from(plan.source_fps)))
+            .round()
+            .max(1.0) as u64
+    } else {
+        let mut mult = 2u32;
+        while plan.source_fps.saturating_mul(mult) < plan.target_fps && mult < 16 {
+            mult *= 2;
+        }
+        actual_in.saturating_mul(u64::from(mult))
+    }
+}
+
+fn run_interpolate_stage(ctx: &BoostCtx<'_>, plan: &BoostPlan) -> CmdOutcome {
+    let passes = plan.rife_passes.max(1);
+    if passes == 1 {
+        return run_single_rife_pass(
+            ctx,
+            plan,
+            ctx.frames_in,
+            ctx.frames_out,
+            0,
+            1,
+            plan.rife_target_frames,
+        );
+    }
+    let work_parent = ctx.frames_out.parent().unwrap_or(ctx.frames_out);
+    let mut current_in = ctx.frames_in.to_path_buf();
+    let mut temp_dirs = Vec::new();
+    let mut expected_prev = count_image_files(ctx.frames_in).max(1);
+    for pass in 0..passes {
+        let is_last = pass + 1 == passes;
+        let out_dir = if is_last {
+            ctx.frames_out.to_path_buf()
+        } else {
+            let p = work_parent.join(format!("rife_pass_{pass}"));
+            if let Err(err) = fs::create_dir_all(&p) {
+                for d in temp_dirs {
+                    let _ = fs::remove_dir_all(d);
+                }
+                return CmdOutcome::Failed(err.to_string());
+            }
+            temp_dirs.push(p.clone());
+            p
+        };
+        let pass_target = expected_prev.saturating_mul(2);
+        let outcome =
+            run_single_rife_pass(ctx, plan, &current_in, &out_dir, pass, passes, pass_target);
+        if !matches!(outcome, CmdOutcome::Finished) {
+            for d in temp_dirs {
+                let _ = fs::remove_dir_all(d);
+            }
+            return outcome;
+        }
+        expected_prev = count_image_files(&out_dir).max(pass_target);
+        current_in = out_dir;
+    }
+    for d in temp_dirs {
+        let _ = fs::remove_dir_all(d);
+    }
+    CmdOutcome::Finished
+}
+
+fn run_single_rife_pass(
+    ctx: &BoostCtx<'_>,
+    plan: &BoostPlan,
+    in_dir: &Path,
+    out_dir: &Path,
+    pass_idx: u32,
+    total_passes: u32,
+    target_frames: u64,
+) -> CmdOutcome {
+    let model_name = plan.model_name.as_str();
+    let args = build_rife_plan_args(in_dir, out_dir, ctx.model_dir, plan);
+    let pass_base = pass_idx as f32 / total_passes.max(1) as f32;
+    let pass_span = 1.0 / total_passes.max(1) as f32;
+    send_progress(
+        ctx.tx,
+        BoostStage::Interpolate,
+        pass_base,
+        format!(
+            "0/{target_frames} ({model_name} {}/{})",
+            pass_idx + 1,
+            total_passes
+        ),
+    );
+    run_cancellable(ctx.rife, &args, false, ctx.cancel, ctx.username, |_| {
+        let done = count_image_files(out_dir);
+        let local = stage_fraction_by_count(done, target_frames);
+        send_progress(
+            ctx.tx,
+            BoostStage::Interpolate,
+            (pass_base + local * pass_span).clamp(0.0, 1.0),
+            format!(
+                "{done}/{target_frames} ({model_name} {}/{})",
+                pass_idx + 1,
+                total_passes
+            ),
+        );
+    })
+}
+
+fn emit_stage_outcome(tx: &Sender<BoostEvent>, stage: BoostStage, outcome: CmdOutcome) -> bool {
+    match outcome {
+        CmdOutcome::Finished => true,
+        CmdOutcome::Cancelled => {
+            let _ = tx.send(BoostEvent::Cancelled);
+            false
+        }
+        CmdOutcome::Failed(reason) => {
+            let _ = tx.send(BoostEvent::Failed {
+                stage: stage.as_str().to_string(),
+                reason,
+            });
+            false
+        }
+    }
+}
+
+fn build_actual_plan(
+    req: &BoostRunRequest,
+    ffmpeg: &Path,
+    model_dir: &Path,
+) -> Result<(BoostPlan, f64), String> {
+    let ffprobe = resolve_ffprobe_exe_for_mode(&req.addons_dir, req.portable);
+    let (src_dims, src_fps, duration_secs) =
+        probe_video_meta(ffmpeg, ffprobe.as_deref(), &req.source_path)?;
+    let model_name = model_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "rife-v2.3".to_string());
+    let (_, supports_n) =
+        vela_core::boost::select_best_rife_model(std::slice::from_ref(&model_name));
+    let dur_u64 = duration_secs.ceil().max(1.0) as u64;
+    let plan = compute_boost_plan(
+        src_dims.0,
+        src_dims.1,
+        src_fps,
+        dur_u64,
+        req.target_mode,
+        req.output_res,
+        req.display_size,
+        supports_n,
+        &model_name,
+        req.is_igpu,
+        req.vram_mb,
+    )?;
+    Ok((plan, duration_secs))
+}
+
+fn commit_boost_output(
+    temp_out: &Path,
+    boost_root: &Path,
+    source: &Path,
+    target_fps: u32,
+) -> Result<PathBuf, String> {
+    let stem = source
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "boosted".to_string());
+    let final_out = boost_root.join(format!("{stem}_{target_fps}fps.mp4"));
+    let _ = fs::remove_file(&final_out);
+    if let Err(err) = fs::rename(temp_out, &final_out) {
+        fs::copy(temp_out, &final_out)
+            .map_err(|copy_err| format!("move failed ({err}); copy failed ({copy_err})"))?;
+    }
+    Ok(final_out)
+}
+
+fn run_boost_pipeline(req: BoostRunRequest, cancel: &AtomicBool, tx: &Sender<BoostEvent>) {
+    let (ffmpeg, rife, model_dir, _) = match prepare_boost_paths(&req) {
+        Ok(p) => p,
+        Err(reason) => {
+            let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(reason));
+            return;
+        }
+    };
+    let (mut plan, duration_secs) = match build_actual_plan(&req, &ffmpeg, &model_dir) {
+        Ok(v) => v,
+        Err(reason) => {
+            let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(reason));
+            return;
+        }
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let boost_root = req.cache_dir.join("boost");
+    if let Err(reason) = check_boost_disk_space(&boost_root, &plan) {
+        let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(reason));
+        return;
+    }
+    let work_root = boost_root.join(next_work_dir_name(stamp));
+    let (frames_in, frames_out) = (work_root.join("in"), work_root.join("out"));
+    if let Err(err) = fs::create_dir_all(&frames_in).and_then(|_| fs::create_dir_all(&frames_out)) {
+        let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(err.to_string()));
+        return;
+    }
+    let _cleanup = TempDirGuard(work_root.clone());
+
+    let est_in = (duration_secs * f64::from(plan.source_fps))
+        .round()
+        .max(1.0) as u64;
+    let ctx = BoostCtx {
+        ffmpeg: &ffmpeg,
+        rife: &rife,
+        model_dir: &model_dir,
+        source: &req.source_path,
+        frames_in: &frames_in,
+        frames_out: &frames_out,
+        duration_secs,
+        cancel,
+        username: req.username_hint.as_deref(),
+        tx,
+    };
+    let actual_in = match run_extract_stage(&ctx, &plan, est_in) {
+        Ok(n) => n,
+        Err(outcome) => {
+            let _ = emit_stage_outcome(tx, BoostStage::Extract, outcome);
+            return;
+        }
+    };
+    plan.rife_target_frames = recompute_target_frames(&plan, actual_in);
+
+    let rife_out = run_interpolate_stage(&ctx, &plan);
+    if !emit_stage_outcome(tx, BoostStage::Interpolate, rife_out) {
+        return;
+    }
+
+    let has_cas =
+        !probe_ffmpeg_capability(&ffmpeg, &["-nostdin", "-hide_banner", "-filters"], &["cas"])
+            .is_empty();
+    let temp_out = work_root.join("encoded.mp4");
+    send_progress(
+        tx,
+        BoostStage::Encode,
+        0.0,
+        format!("0/{} frames", plan.rife_target_frames),
+    );
+    let enc_out = run_encode_with_fallback(&ctx, &temp_out, &plan, req.sharpen, has_cas);
+    if !emit_stage_outcome(tx, BoostStage::Encode, enc_out) {
+        return;
+    }
+
+    match commit_boost_output(&temp_out, &boost_root, &req.source_path, plan.target_fps) {
+        Ok(output_path) => {
+            if req.max_cache_bytes > 0 {
+                if let Err(err) = vela_core::boost::cleanup_lru_cache(
+                    &boost_root,
+                    req.max_cache_bytes,
+                    std::slice::from_ref(&output_path),
+                ) {
+                    tracing::warn!(error = %err, "boost LRU cleanup failed");
+                }
+            }
+            let _ = tx.send(BoostEvent::Completed { output_path });
+        }
+        Err(reason) => {
+            let _ = emit_stage_outcome(tx, BoostStage::Encode, CmdOutcome::Failed(reason));
+        }
+    }
+}
+
+pub fn spawn_boost_worker(
+    req: BoostRunRequest,
+    cancel: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    tx: Sender<BoostEvent>,
+) {
+    thread::spawn(move || {
+        let _guard = ActiveWorkerGuard(active);
+        run_boost_pipeline(req, &cancel, &tx);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_frames_and_redacts_stderr_tail() {
+        let dir = std::env::temp_dir().join(format!("vela_boost_cnt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("00000001.png"), b"a").unwrap();
+        fs::write(dir.join("00000002.png"), b"b").unwrap();
+        fs::write(dir.join("ignore.txt"), b"c").unwrap();
+        assert_eq!(count_image_files(&dir), 2);
+        let _ = fs::remove_dir_all(&dir);
+
+        let lines = vec![
+            "line 1".to_string(),
+            r"Error opening C:\Users\Alice\Videos\clip.mp4".to_string(),
+        ];
+        let tail = format_redacted_tail(&lines, Some("Alice"));
+        assert!(!tail.contains("Alice"));
+        assert!(tail.contains("<USER>"));
+    }
+
+    #[test]
+    fn qa_w3_bugs_041_042_043_meta_error_encode_frames_and_unique_workdir() {
+        assert!(parse_video_meta_from_stderr("Duration: 00:00:05.00, bitrate: 100 kb/s").is_err());
+        let ok = parse_video_meta_from_stderr(
+            "Duration: 00:00:10.00, Stream #0:0: Video: h264, yuv420p, 1280x720, 25 fps",
+        )
+        .expect("valid stream");
+        assert_eq!(ok.0, (1280, 720));
+        assert_eq!(ok.1, Some(25));
+        assert!((ok.2 - 10.0).abs() < 0.01);
+
+        let plan = compute_boost_plan(
+            1920,
+            1080,
+            25,
+            10,
+            TargetFpsMode::Custom(60),
+            BoostOutputResolution::MatchDisplay,
+            (1920, 1080),
+            false,
+            "rife-v2.3",
+            false,
+            None,
+        )
+        .expect("plan");
+        assert_eq!(plan.rife_target_frames, 1000);
+        assert_eq!(plan.post_fps_filter, Some(60));
+        assert_eq!(compute_encode_target_frames(&plan, 10.0), 600);
+
+        let a = next_work_dir_name(12345);
+        let b = next_work_dir_name(12345);
+        assert_ne!(a, b);
+        assert!(a.contains(&std::process::id().to_string()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn boost_runner_sets_create_no_window_flag() {
+        assert_eq!(hidden_creation_flags(), 0x0800_0000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancellable_command_kills_process_promptly_and_cleans_tempdir() {
+        let work = std::env::temp_dir().join(format!("vela_boost_cancel_{}", std::process::id()));
+        fs::create_dir_all(&work).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+
+        let t0 = Instant::now();
+        let waiter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(250));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let outcome = run_cancellable(
+            Path::new("ping"),
+            &["-n".to_string(), "10".to_string(), "127.0.0.1".to_string()],
+            false,
+            &cancel,
+            None,
+            |_| {},
+        );
+        waiter.join().unwrap();
+        assert!(matches!(outcome, CmdOutcome::Cancelled));
+        assert!(t0.elapsed() < Duration::from_secs(3));
+
+        {
+            let _guard = TempDirGuard(work.clone());
+        }
+        assert!(!work.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancellable_command_drains_stderr_without_deadlock_and_returns_tail() {
+        let cancel = AtomicBool::new(false);
+        let ps = "1..800 | ForEach-Object { [Console]::Error.WriteLine('err line ' + $_ + ' xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx') }; exit 2";
+        let outcome = run_cancellable(
+            Path::new("powershell"),
+            &[
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                ps.to_string(),
+            ],
+            false,
+            &cancel,
+            None,
+            |_| {},
+        );
+        match outcome {
+            CmdOutcome::Failed(msg) => {
+                assert!(msg.contains("exit status"));
+                assert!(msg.contains("err line 800"));
+            }
+            _ => panic!("expected failure with stderr tail"),
+        }
+    }
+}
