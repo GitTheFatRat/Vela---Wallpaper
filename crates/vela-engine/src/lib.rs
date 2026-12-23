@@ -133,21 +133,252 @@ fn run_probe_desktop() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn parse_u64_flag(args: &[String], flag: &str) -> Option<u64> {
-    let pos = args.iter().position(|a| a == flag)?;
-    args.get(pos + 1)?.parse::<u64>().ok()
+const MAX_STARTUP_LOG_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineCliCommand {
+    Help,
+    Daemon {
+        portable: bool,
+    },
+    Probe {
+        use_wgpu: bool,
+    },
+    ProbeDesktop,
+    ProbeMf {
+        video_path: String,
+        bench_secs: Option<u64>,
+        speed: f32,
+        cap_fps: u32,
+        pause_secs: u64,
+    },
+    PocShader {
+        seconds: Option<u64>,
+        reattach_after: Option<u64>,
+    },
 }
 
-fn parse_f32_flag(args: &[String], flag: &str) -> Option<f32> {
-    let pos = args.iter().position(|a| a == flag)?;
-    args.get(pos + 1)?.parse::<f32>().ok()
+fn take_flag_value(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    slot: &mut Option<String>,
+) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate flag {flag}"));
+    }
+    let val = if let Some(eq) = args[*idx].strip_prefix(&format!("{flag}=")) {
+        if eq.is_empty() {
+            return Err(format!("missing value after {flag}"));
+        }
+        *idx += 1;
+        eq.to_string()
+    } else {
+        let next = args
+            .get(*idx + 1)
+            .ok_or_else(|| format!("missing value after {flag}"))?;
+        if next.is_empty() {
+            return Err(format!("missing value after {flag}"));
+        }
+        *idx += 2;
+        next.clone()
+    };
+    *slot = Some(val);
+    Ok(())
 }
 
-fn run_probe_mf(path_str: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(secs) = parse_u64_flag(args, "--bench-secs") {
-        let speed = parse_f32_flag(args, "--speed").unwrap_or(1.0);
-        let cap_fps = parse_u64_flag(args, "--cap-fps").unwrap_or(60) as u32;
-        let pause_secs = parse_u64_flag(args, "--pause-secs").unwrap_or(0);
+fn set_mode(mode: &mut Option<&'static str>, next: &'static str) -> Result<(), String> {
+    if let Some(prev) = *mode {
+        if prev != next {
+            return Err(format!("conflicting mode flags: {prev} and {next}"));
+        }
+    }
+    *mode = Some(next);
+    Ok(())
+}
+
+#[derive(Default)]
+struct ParsedFlags {
+    mode: Option<&'static str>,
+    portable: bool,
+    use_wgpu: bool,
+    mf_path: Option<String>,
+    bench_secs: Option<String>,
+    speed: Option<String>,
+    cap_fps: Option<String>,
+    pause_secs: Option<String>,
+    seconds: Option<String>,
+    reattach_after: Option<String>,
+}
+
+fn scan_cli_flags(args: &[String]) -> Result<Option<ParsedFlags>, String> {
+    let mut f = ParsedFlags::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--help" | "-h" => return Ok(None),
+            "--daemon" => {
+                set_mode(&mut f.mode, "--daemon")?;
+                i += 1;
+            }
+            "--portable" => {
+                f.portable = true;
+                i += 1;
+            }
+            "--probe" => {
+                set_mode(&mut f.mode, "--probe")?;
+                i += 1;
+            }
+            "--wgpu" => {
+                f.use_wgpu = true;
+                i += 1;
+            }
+            "--probe-desktop" => {
+                set_mode(&mut f.mode, "--probe-desktop")?;
+                i += 1;
+            }
+            "--poc-shader" => {
+                set_mode(&mut f.mode, "--poc-shader")?;
+                i += 1;
+            }
+            "--probe-mf" => {
+                set_mode(&mut f.mode, "--probe-mf")?;
+                let path = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--probe-mf requires a video path argument".to_string())?;
+                if path.is_empty() || path.starts_with("--") {
+                    return Err("--probe-mf requires a video path argument".to_string());
+                }
+                if f.mf_path.is_some() {
+                    return Err("duplicate flag --probe-mf".to_string());
+                }
+                f.mf_path = Some(path.clone());
+                i += 2;
+            }
+            s if s == "--bench-secs" || s.starts_with("--bench-secs=") => {
+                take_flag_value(args, &mut i, "--bench-secs", &mut f.bench_secs)?;
+            }
+            s if s == "--speed" || s.starts_with("--speed=") => {
+                take_flag_value(args, &mut i, "--speed", &mut f.speed)?;
+            }
+            s if s == "--cap-fps" || s.starts_with("--cap-fps=") => {
+                take_flag_value(args, &mut i, "--cap-fps", &mut f.cap_fps)?;
+            }
+            s if s == "--pause-secs" || s.starts_with("--pause-secs=") => {
+                take_flag_value(args, &mut i, "--pause-secs", &mut f.pause_secs)?;
+            }
+            s if s == "--seconds" || s.starts_with("--seconds=") => {
+                take_flag_value(args, &mut i, "--seconds", &mut f.seconds)?;
+            }
+            s if s == "--reattach-after" || s.starts_with("--reattach-after=") => {
+                take_flag_value(args, &mut i, "--reattach-after", &mut f.reattach_after)?;
+            }
+            other => return Err(format!("unknown or unexpected argument '{other}'")),
+        }
+    }
+    Ok(Some(f))
+}
+
+fn parse_ranged_u64(raw: &str, flag: &str, min: u64, max: u64) -> Result<u64, String> {
+    let val = raw
+        .parse::<u64>()
+        .map_err(|_| format!("invalid {flag} value '{raw}': expected integer {min}..={max}"))?;
+    if val < min || val > max {
+        return Err(format!("{flag} must be within {min}..={max}, got {val}"));
+    }
+    Ok(val)
+}
+
+fn parse_speed_arg(raw: &str) -> Result<f32, String> {
+    let val = raw
+        .parse::<f32>()
+        .map_err(|_| format!("invalid --speed value '{raw}': expected number 0.1..=10.0"))?;
+    if !val.is_finite() || !(0.1..=10.0).contains(&val) {
+        return Err(format!(
+            "--speed must be finite within 0.1..=10.0, got {raw}"
+        ));
+    }
+    Ok(val)
+}
+
+/// Strictly parses `vela-engine` CLI flags, rejecting unknown, conflicting, or invalid arguments.
+pub fn parse_engine_cli(args: &[String]) -> Result<EngineCliCommand, String> {
+    let Some(f) = scan_cli_flags(args)? else {
+        return Ok(EngineCliCommand::Help);
+    };
+    let mode = f.mode.unwrap_or("--daemon");
+    if f.use_wgpu && mode != "--probe" {
+        return Err("--wgpu can only be used with --probe".to_string());
+    }
+    if (f.bench_secs.is_some()
+        || f.speed.is_some()
+        || f.cap_fps.is_some()
+        || f.pause_secs.is_some())
+        && mode != "--probe-mf"
+    {
+        return Err("--bench-secs/--speed/--cap-fps/--pause-secs require --probe-mf".to_string());
+    }
+    if (f.seconds.is_some() || f.reattach_after.is_some()) && mode != "--poc-shader" {
+        return Err("--seconds/--reattach-after require --poc-shader".to_string());
+    }
+    match mode {
+        "--probe" => Ok(EngineCliCommand::Probe {
+            use_wgpu: f.use_wgpu,
+        }),
+        "--probe-desktop" => Ok(EngineCliCommand::ProbeDesktop),
+        "--probe-mf" => Ok(EngineCliCommand::ProbeMf {
+            video_path: f.mf_path.unwrap_or_default(),
+            bench_secs: f
+                .bench_secs
+                .as_deref()
+                .map(|v| parse_ranged_u64(v, "--bench-secs", 1, 86_400))
+                .transpose()?,
+            speed: f
+                .speed
+                .as_deref()
+                .map(parse_speed_arg)
+                .transpose()?
+                .unwrap_or(1.0),
+            cap_fps: f
+                .cap_fps
+                .as_deref()
+                .map(|v| parse_ranged_u64(v, "--cap-fps", 1, 1000))
+                .transpose()?
+                .unwrap_or(60) as u32,
+            pause_secs: f
+                .pause_secs
+                .as_deref()
+                .map(|v| parse_ranged_u64(v, "--pause-secs", 0, 86_400))
+                .transpose()?
+                .unwrap_or(0),
+        }),
+        "--poc-shader" => Ok(EngineCliCommand::PocShader {
+            seconds: f
+                .seconds
+                .as_deref()
+                .map(|v| parse_ranged_u64(v, "--seconds", 1, u64::MAX))
+                .transpose()?,
+            reattach_after: f
+                .reattach_after
+                .as_deref()
+                .map(|v| parse_ranged_u64(v, "--reattach-after", 1, u64::MAX))
+                .transpose()?,
+        }),
+        _ => Ok(EngineCliCommand::Daemon {
+            portable: f.portable,
+        }),
+    }
+}
+
+fn run_probe_mf(
+    path_str: &str,
+    bench_secs: Option<u64>,
+    speed: f32,
+    cap_fps: u32,
+    pause_secs: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(secs) = bench_secs {
         let b = platform::windows::d3d11_mf::bench_mf_headless(
             std::path::Path::new(path_str),
             secs,
@@ -219,70 +450,220 @@ fn print_help() {
 /// Runs `vela-engine` CLI or daemon mode. Returns the desired process exit code.
 pub fn run_engine_entry(args: &[String], self_has_ui: bool, default_portable: bool) -> i32 {
     SELF_HOSTS_UI.store(self_has_ui, Ordering::Relaxed);
-    let is_cli = args.iter().any(|arg| {
-        matches!(
-            arg.as_str(),
-            "--probe" | "--probe-desktop" | "--probe-mf" | "--poc-shader" | "--help" | "-h"
-        )
-    });
+    let parsed = parse_engine_cli(args);
+    let is_cli = !matches!(parsed, Ok(EngineCliCommand::Daemon { .. }));
     if is_cli {
         let _ = platform::windows::priority::attach_parent_console();
     }
     init_tracing();
 
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        print_help();
-        return 0;
-    }
-    if let Some(pos) = args.iter().position(|arg| arg == "--probe-mf") {
-        let Some(video_path) = args.get(pos + 1) else {
-            tracing::error!("--probe-mf requires a video path argument");
+    let cmd = match parsed {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            eprintln!("vela-engine: {err}");
+            tracing::error!(error = %err, "invalid CLI arguments");
             return 2;
-        };
-        if let Err(err) = run_probe_mf(video_path, args) {
-            tracing::error!(error = %err, "MF zero-copy probe failed");
-            return 1;
         }
-        return 0;
-    }
-    if args.iter().any(|arg| arg == "--probe") {
-        let use_wgpu = args.iter().any(|arg| arg == "--wgpu");
-        run_probe(use_wgpu);
-        return 0;
-    }
-    if args.iter().any(|arg| arg == "--probe-desktop") {
-        if let Err(err) = run_probe_desktop() {
-            tracing::error!(error = %err, "desktop probe failed");
-            return 1;
+    };
+    match cmd {
+        EngineCliCommand::Help => {
+            print_help();
+            0
         }
-        return 0;
-    }
-    if args.iter().any(|arg| arg == "--poc-shader") {
-        let seconds = match poc_shader::parse_poc_seconds(args) {
-            Ok(value) => value,
+        EngineCliCommand::ProbeMf {
+            video_path,
+            bench_secs,
+            speed,
+            cap_fps,
+            pause_secs,
+        } => match run_probe_mf(&video_path, bench_secs, speed, cap_fps, pause_secs) {
+            Ok(()) => 0,
             Err(err) => {
-                tracing::error!(error = %err, "invalid --poc-shader arguments");
-                return 2;
+                tracing::error!(error = %err, "MF zero-copy probe failed");
+                1
             }
-        };
-        let reattach_after = match poc_shader::parse_reattach_after(args) {
-            Ok(value) => value,
-            Err(err) => {
-                tracing::error!(error = %err, "invalid --reattach-after arguments");
-                return 2;
-            }
-        };
-        if let Err(err) = poc_shader::run_poc_shader(seconds, reattach_after) {
-            tracing::error!(error = %err, "shader POC failed");
-            return 1;
+        },
+        EngineCliCommand::Probe { use_wgpu } => {
+            run_probe(use_wgpu);
+            0
         }
-        return 0;
+        EngineCliCommand::ProbeDesktop => match run_probe_desktop() {
+            Ok(()) => 0,
+            Err(err) => {
+                tracing::error!(error = %err, "desktop probe failed");
+                1
+            }
+        },
+        EngineCliCommand::PocShader {
+            seconds,
+            reattach_after,
+        } => match poc_shader::run_poc_shader(seconds, reattach_after) {
+            Ok(()) => 0,
+            Err(err) => {
+                tracing::error!(error = %err, "shader POC failed");
+                1
+            }
+        },
+        EngineCliCommand::Daemon { portable } => {
+            let force_portable = default_portable || portable;
+            if let Err(err) = daemon::run_daemon(force_portable) {
+                tracing::error!(error = %err, "vela-engine daemon failed");
+                write_startup_error_log(force_portable, &err);
+                return 1;
+            }
+            0
+        }
+    }
+}
+
+fn write_startup_error_log(force_portable: bool, err: &str) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .map(|p| vela_core::paths::exe_parent_dir(&p))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let app_data_dir = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("Vela"))
+        .unwrap_or_else(|| exe_dir.clone());
+    let paths =
+        vela_core::paths::resolve_app_paths_with_config(&exe_dir, &app_data_dir, force_portable);
+    let logs_dir = paths.base_dir.join("logs");
+    if std::fs::create_dir_all(&logs_dir).is_err() {
+        return;
+    }
+    let user_env = std::env::var("USERNAME").ok();
+    let redacted = vela_core::diagnostics::redact_personal_paths(err, user_env.as_deref());
+    let safe_line =
+        vela_core::diagnostics::sanitize_single_line_log(&redacted, MAX_STARTUP_LOG_BYTES);
+    let _ = vela_core::config::atomic_write_bytes(
+        &logs_dir.join("engine_startup_error.log"),
+        safe_line.as_bytes(),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
     }
 
-    let force_portable = default_portable || args.iter().any(|arg| arg == "--portable");
-    if let Err(err) = daemon::run_daemon(force_portable) {
-        tracing::error!(error = %err, "vela-engine daemon failed");
-        return 1;
+    #[test]
+    fn sl_r04_cli_parser_accepts_valid_and_rejects_bad_conflicting_duplicate_flags() {
+        assert_eq!(
+            parse_engine_cli(&args(&[])),
+            Ok(EngineCliCommand::Daemon { portable: false })
+        );
+        assert_eq!(
+            parse_engine_cli(&args(&["--daemon", "--portable"])),
+            Ok(EngineCliCommand::Daemon { portable: true })
+        );
+        assert_eq!(
+            parse_engine_cli(&args(&["--probe", "--wgpu"])),
+            Ok(EngineCliCommand::Probe { use_wgpu: true })
+        );
+        assert_eq!(
+            parse_engine_cli(&args(&["--help"])),
+            Ok(EngineCliCommand::Help)
+        );
+        assert_eq!(
+            parse_engine_cli(&args(&["--daemon", "-h"])),
+            Ok(EngineCliCommand::Help)
+        );
+        assert_eq!(
+            parse_engine_cli(&args(&[
+                "--probe-mf",
+                r"C:\Hình nền [2026]\clip & 100% '1'.mp4",
+                "--bench-secs=3",
+                "--speed=1.5",
+                "--cap-fps=60",
+                "--pause-secs=1",
+            ])),
+            Ok(EngineCliCommand::ProbeMf {
+                video_path: r"C:\Hình nền [2026]\clip & 100% '1'.mp4".to_string(),
+                bench_secs: Some(3),
+                speed: 1.5,
+                cap_fps: 60,
+                pause_secs: 1,
+            })
+        );
+        assert_eq!(
+            parse_engine_cli(&args(&[
+                "--poc-shader",
+                "--seconds=5",
+                "--reattach-after=2"
+            ])),
+            Ok(EngineCliCommand::PocShader {
+                seconds: Some(5),
+                reattach_after: Some(2),
+            })
+        );
+
+        let rejected = [
+            &["--bogus"][..],
+            &["--version"][..],
+            &["stray.mp4"][..],
+            &["--wgpu"][..],
+            &["--bench-secs", "2"][..],
+            &["--seconds", "5"][..],
+            &["--daemon", "--probe"][..],
+            &["--probe", "--probe-desktop"][..],
+            &["--probe-mf", "a.mp4", "--poc-shader"][..],
+            &["--probe-mf"][..],
+            &["--probe-mf", "--bench-secs"][..],
+            &["--probe-mf", "a.mp4", "--bench-secs"][..],
+            &["--probe-mf", "a.mp4", "--bench-secs=0"][..],
+            &["--probe-mf", "a.mp4", "--bench-secs", "-5"][..],
+            &["--probe-mf", "a.mp4", "--bench-secs", "abc"][..],
+            &[
+                "--probe-mf",
+                "a.mp4",
+                "--bench-secs",
+                "18446744073709551615",
+            ][..],
+            &["--probe-mf", "a.mp4", "--bench-secs="][..],
+            &[
+                "--probe-mf",
+                "a.mp4",
+                "--bench-secs",
+                "2",
+                "--bench-secs",
+                "3",
+            ][..],
+            &["--probe-mf", "a.mp4", "--cap-fps", "0"][..],
+            &["--probe-mf", "a.mp4", "--speed", "NaN"][..],
+            &["--probe-mf", "a.mp4", "--speed", "-1.0"][..],
+            &["--probe-mf", "a.mp4", "--speed", "inf"][..],
+            &["--poc-shader", "--seconds", "5", "--seconds", "0"][..],
+            &["--poc-shader", "--seconds="][..],
+            &["--poc-shader", "--reattach-after", "0"][..],
+        ];
+        for bad in rejected {
+            assert!(
+                parse_engine_cli(&args(bad)).is_err(),
+                "expected CLI args {bad:?} rejected"
+            );
+        }
     }
-    0
+
+    #[test]
+    fn sl_r04_write_startup_error_log_redacts_and_caps_payload() {
+        let dir = std::env::temp_dir().join(format!("vela_sl_r04_log_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let noisy = format!(
+            "err C:\\Users\\SecretName\\a.mp4 https://user:pw@host.test/p?token=secret123\r\nFAKE\0{}",
+            "é".repeat(40_000)
+        );
+        let redacted = vela_core::diagnostics::redact_personal_paths(&noisy, Some("SecretName"));
+        let safe =
+            vela_core::diagnostics::sanitize_single_line_log(&redacted, MAX_STARTUP_LOG_BYTES);
+        assert!(!safe.contains("SecretName"));
+        assert!(!safe.contains("user:pw"));
+        assert!(!safe.contains("secret123"));
+        assert!(!safe.contains('\r') && !safe.contains('\n') && !safe.contains('\0'));
+        assert!(safe.len() <= MAX_STARTUP_LOG_BYTES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

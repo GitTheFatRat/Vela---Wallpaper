@@ -1,7 +1,7 @@
 # Vela — Feature Truth Matrix (End-to-End Runtime Audit)
 
 > Nhật ký kiểm chứng độc lập 10 vòng ("Thật hay Bù nhìn"). Không ghi đè [QA_BUG_LOG.md](QA_BUG_LOG.md).
-> **Trạng thái:** Đã hoàn tất Truth Fix Loop (`WAVE 1/4 -> 4/4`) cho toàn bộ `TRUTH-001..024`. Còn `0` `BROKEN`, `0` `STUB`, `0` `PARTIAL`; `10` mục `NEEDS_MANUAL` sẵn sàng kiểm trực quan trên Windows 10.
+> **Trạng thái:** Đã hoàn tất Truth Fix Loop (`WAVE 1/4 -> 4/4`) và **Vela v1.1 (`Hướng B + Hướng C`, Wave 1/4 -> 4/4)**. Còn `0` `BROKEN`, `0` `STUB`, `0` `PARTIAL`. Các mục `TRUTH-012`, `016`, `019`, `022` đã được nâng cấp thật ở v1.1 (chi tiết mục 20).
 
 ## 1. Hiện trạng Repo, Binary và Baseline
 
@@ -59,10 +59,10 @@
 | T-CFG-13 | 6 | `display.mode` (`PerMonitor`/`Clone`/`Span`) | UI Displays dropdown (`settings.rs`), `config.toml` | `Clone`/`Span` đã disable trong UI (chỉ hỗ trợ `PerMonitor` ở v1.0); `WM_DISPLAYCHANGE` đã nối để resync màn hình | HONESTLY_SCOPED | Wave 4: `TRUTH-017` PASS (`settings.display.clone_span_v1_note` + `take_display_changed()`) | v1.x nếu làm `Clone`/`Span` |
 | T-CFG-14 | 4 | `display.fit_mode` (`Fill`/`Fit`/`Stretch`/`Center`) | UI Displays (`settings.rs`), Inspector (`inspector.rs`), `config.toml` | `post_pass.hlsl` (D3D11) & `post_pass.wgsl` (wgpu) | REAL | Readback `32x64` portrait trên `64x32` target (cả HLSL & WGSL trùng khớp): `Fill 0.0%`, `Fit 75.0%`, `Stretch 0.0%`, `Center 50.0%` black | — |
 | T-CFG-15 | 6 | `display.crossfade_ms` | UI Displays slider (`settings.rs`), `config.toml` | Slider đã disable trong UI kèm ghi chú v1.0 (`settings.display.crossfade_v1_note`); `post_renderer.rs` giữ trường `self.crossfade` | HONESTLY_SCOPED | Wave 4: `TRUTH-017` PASS | v1.x nếu làm 2-texture crossfade |
-| T-CFG-16 | 4 | `audio.master_volume` | UI Displays slider (`settings.rs`), `config.toml` | Control đã disable trong UI; IPC `SetMasterVolume` trả `Error("unsupported")` | HONESTLY_SCOPED | Wave 4: `TRUTH-012` PASS | v1.x nếu nối audio backend |
-| T-CFG-17 | 4 | `audio.muted` | UI Displays checkbox (`settings.rs`), `config.toml` | Control đã disable trong UI; IPC `SetMuted` trả `Error("unsupported")` | HONESTLY_SCOPED | Wave 4: `TRUTH-012` PASS | v1.x nếu nối audio backend |
-| T-CFG-18 | 4 | `audio.auto_mute_fullscreen` | UI Displays checkbox (`settings.rs`), `config.toml` | Control đã disable trong UI | HONESTLY_SCOPED | Wave 4: `TRUTH-012` PASS | v1.x nếu nối audio backend |
-| T-CFG-19 | 4 | `audio.auto_mute_other_audio` | UI Displays checkbox (`settings.rs`), `config.toml` | Control đã disable trong UI | HONESTLY_SCOPED | Wave 4: `TRUTH-012` PASS | v1.x nếu nối WASAPI session |
+| T-CFG-16 | 4 | `audio.master_volume` | UI Displays slider (`settings.rs`), `config.toml` | Slider đã mở; `daemon.rs` -> `AudioSharedState` -> `audio.rs` (MF PCM + WASAPI shared render) | REAL | v1.1 Wave 4 (`TRUTH-012`): `audio_gating_gain_pcm16_and_other_session_rules` + IPC `SetMasterVolume` PASS (bỏ lỗi `unsupported`) | Giới hạn: chỉ nhánh native MF video ở `1.00x`; `ffmpeg-pipe` WebM/MKV chưa bật âm thanh |
+| T-CFG-17 | 4 | `audio.muted` | UI Displays checkbox (`settings.rs`), Tray, `config.toml` | Checkbox & Tray `Mute/Unmute` đã mở; `audio_shared.set_muted` ngắt WASAPI & bỏ decode PCM khi bật | REAL | v1.1 Wave 4 (`TRUTH-012`): IPC `SetMuted`/`ToggleMute` + `audio.rs` PASS | — |
+| T-CFG-18 | 4 | `audio.auto_mute_fullscreen` | UI Displays checkbox (`settings.rs`), `config.toml` | `daemon.rs::update_guard` đẩy `is_fullscreen_active()` sang `audio_shared.set_fullscreen_active` | REAL | v1.1 Wave 4 (`TRUTH-012`): unit test `should_play_audio_base` PASS | Kiểm trực quan thêm khi chơi game fullscreen |
+| T-CFG-19 | 4 | `audio.auto_mute_other_audio` | UI Displays checkbox (`settings.rs`), `config.toml` | `audio.rs` poll WASAPI `IAudioSessionManager2` + `IAudioMeterInformation::GetPeakValue` mỗi 750ms (bỏ qua PID của Vela) chỉ khi âm thanh đang bật | REAL | v1.1 Wave 4 (`TRUTH-012`): unit test `is_other_session_audible` PASS | — |
 | T-CFG-20 | 9 | `storage.portable_mode` | UI Displays checkbox (`settings.rs`), `--portable`, `portable.flag`, `config.toml` | `resolve_app_paths_with_config` (`paths.rs`), `find_system_binary_with_mode` (`addons.rs`), `build_startup_command` (`daemon.rs`) | REAL | `TR9_PORTABLE_OK`: ưu tiên `portable.flag > exe_dir/config.toml > app_data/config.toml`; cô lập `tools/` & `cache/` khi portable | — |
 | T-CFG-21 | 9 | `storage.auto_setup_addons` | UI Displays (`settings.rs`), Addons (`addons.rs`), `config.toml` | Mặc định `false`; `state.rs` gọi `start_addon_setup(false)` khi mở `vela-ui` | REAL | `truth_r9_portable_priority_vietnamese_special_chars_and_binary_isolation` PASS | — |
 | T-CFG-22 | 3 | `storage.boost_cache_max_mb` | `config.toml`, Cache card (`addons.rs`) | `boost_runner.rs` gọi `vela_core::boost::cleanup_lru_cache` sau `commit_boost_output` (bảo vệ file mới xuất) | REAL | Wave 4: `TRUTH-007` PASS | — |
@@ -70,8 +70,8 @@
 | T-CFG-24 | 8 | `storage.cache_dir` | `config.toml`, Settings chỉ đọc (`settings.rs`) | `paths.rs` đọc & validate `storage.cache_dir` khi `!portable` (chặn null/`..`); khóa `cache/` khi `portable` | REAL | Wave 4: `TRUTH-021` PASS (`truth_r8_storage_addons_dir_and_cache_dir_ignored_by_paths_rs`) | — |
 | T-CFG-25 | 9 | `general.language` (`En`/`Vi`) | Sidebar EN/VI (`app.rs`), `config.toml` | `set_language()` (`state.rs`) kiểm `config_locked` (`QA-BUG-022`), lưu `config.toml`, gửi `IpcRequest::ApplyConfig` sang tray | REAL | Wave 3: `TRUTH-023` PASS; parity EN/VI `227/227` (`ONLY_EN=0`, `ONLY_VI=0`) | — |
 | T-CFG-26 | 9 | `general.start_with_windows` | UI Displays checkbox (`settings.rs`), `config.toml` | `sync_startup_on_boot()` gọi trong `run_daemon` (`daemon.rs`) + `apply_autostart_if_changed` khi `ReloadConfig` | REAL | Wave 3: `TRUTH-024` PASS + `wave3_vn_utc_offset_and_boot_autostart_mock` | — |
-| T-CFG-27 | 8 | `general.check_updates` | UI Diagnostics checkbox (`diagnostics.rs`), `config.toml` | Checkbox và nút `Check now` đã disable khi `RELEASE_REPO_URL.is_none()` kèm `diagnostics.updates_unconfigured` | HONESTLY_SCOPED | Wave 4: `TRUTH-022` PASS | Gắn URL khi publish repo |
-| T-CFG-28 | 7 | `general.tray_hotkeys` | `config.toml`, ghi chú UI Settings (`settings.rs`) | Ghi chú rõ v1.0 chưa hỗ trợ phím tắt khay hệ thống & tạm dừng `Win+L` (`settings.performance.v1_scope_note`) | HONESTLY_SCOPED | Wave 4: `TRUTH-019` PASS | v1.x nếu nối `WM_HOTKEY` |
+| T-CFG-27 | 8 | `general.check_updates` | UI Diagnostics (`diagnostics.rs`), `config.toml` (`general.update_repo`) | Đọc `general.update_repo` (strict `owner/repo`, mặc định `None`); khi hợp lệ chạy `check_github_updates_live` qua `ureq` + `NativeTls` ở thread nền, không tự mở trình duyệt | REAL | v1.1 Wave 2 (`TRUTH-022`): `validates_github_repo_slug_and_parses_update_release_json` PASS | Mặc định `None` (chưa gắn repo cố định) |
+| T-CFG-28 | 7 | `general.tray_hotkeys` | UI Performance (`settings.rs`), `config.toml` | `vela_core::hotkeys` + `tray.rs` (`RegisterHotKey`/`UnregisterHotKey`/`WM_HOTKEY`, gỡ cũ trước khi đăng ký mới, cảnh báo không crash nếu trùng phím); kèm `WTSRegisterSessionNotification` (`Win+L`) | NEEDS_MANUAL | v1.1 Wave 3 (`TRUTH-019`): `parses_formats_and_validates_hotkeys` + `lock_pause_state_preserves_manual_pause_across_unlock` PASS; chờ bấm thử phím thật & `Win+L` trên Windows 10 | — |
 | T-CFG-29 | 5 | `taskbar.style` (`Off`/`Clear`/`Blur`/`Acrylic`) | UI Displays (`settings.rs`), `config.toml` | `accent_flags_for_policy` trả `0` chỉ cho `Off`, `0x02` cho mọi style active kể cả `Clear@0%`; `normalize_accent_gradient_color` đổi `Clear` `0x0000_0000 -> 0x00FF_FFFF` (alpha `0x00`) tránh quirk Win10 `19045.2965` fallback màu accent | NEEDS_MANUAL | Win10 `19045.2965` xác nhận `Clear@0% #FFFFFF` trong suốt sạch; unit test `policy_tests` + `TRUTH-014` PASS; chờ kiểm lại `#000000@0%` sau khi chép bản mới | — |
 | T-CFG-30 | 5 | `taskbar.tint_color` | UI Displays color picker (`settings.rs`), `config.toml` | `build_taskbar_accent_policy` đóng gói `0xAABBGGRR`, reject TOML sai type/range | NEEDS_MANUAL | `TR5_PACKING_OK: #FF2040@50% => ABGR 0x804020FF`; chờ kiểm màu thật trên Win10 (mục 16) | — |
 | T-CFG-31 | 5 | `taskbar.opacity` | UI Displays slider (`settings.rs`), `config.toml` | Clamp `0..=100`; `Clear` cho phép `alpha=0`; `Acrylic` ép `alpha >= 1` | NEEDS_MANUAL | `truth_r5_taskbar_config_compat_clamp_invalid_tint_and_abgr_packing` PASS; kiểm tay Win10 (mục 16) | — |
@@ -86,8 +86,8 @@
 | T-IPC-03 | 9 | `IpcRequest::SetPaused(bool)` | Tray, Named Pipe | `daemon.rs` -> `DaemonCmd::SetPaused` -> `resolve_pause_mode` theo `pause_mode` và `detected_tier` thật | REAL | Wave 2: `TRUTH-018` PASS | — |
 | T-IPC-04 | 6 | `IpcRequest::NextWallpaper` | Tray, Named Pipe | `daemon.rs` -> `DaemonCmd::NextWallpaper`; `local_minute_of_day()` (`GetLocalTime`) + `next_shuffle_seed()` động | REAL | Wave 3: `TRUTH-015` PASS | — |
 | T-IPC-05 | 9 | `IpcRequest::SetActiveWallpaper` | UI Apply (`inspector.rs`), Named Pipe | `daemon.rs` -> `DaemonCmd::SetActiveWallpaper`, kiểm `is_file()` + backup wallpaper gốc | REAL | Loopback pipe test PASS | — |
-| T-IPC-06 | 4 | `IpcRequest::SetMuted(bool)` | Named Pipe | `daemon.rs` trả `IpcResponse::Error { code: "unsupported", ... }` | HONESTLY_SCOPED | Wave 4: `TRUTH-012` PASS (không còn `Ack` giả) | v1.x nếu nối audio backend |
-| T-IPC-07 | 4 | `IpcRequest::SetMasterVolume(f32)` | Named Pipe | `daemon.rs` trả `IpcResponse::Error { code: "unsupported", ... }` | HONESTLY_SCOPED | Wave 4: `TRUTH-012` PASS (không còn `Ack` giả) | v1.x nếu nối audio backend |
+| T-IPC-06 | 4 | `IpcRequest::SetMuted(bool)` | Tray, Hotkey, Named Pipe | `daemon.rs` cập nhật `shared.muted`, `config.audio.muted` & `audio_shared.set_muted` (thêm `IpcRequest::ToggleMute`) | REAL | v1.1 Wave 4 (`TRUTH-012`): bỏ lỗi `unsupported`; `ipc.rs` round-trip PASS | — |
+| T-IPC-07 | 4 | `IpcRequest::SetMasterVolume(f32)` | Named Pipe | `daemon.rs` sanitize finite `0..=1`, cập nhật `shared.master_volume` & `audio_shared.set_master_volume` | REAL | v1.1 Wave 4 (`TRUTH-012`): `qa_r8_bug_048` + `audio.rs` PASS | — |
 | T-IPC-08 | 2 | `IpcRequest::SetSharpness(f32)` | Named Pipe | `ipc.rs` ghi chú rõ là legacy shorthand alias của `UpdatePlaybackParams` | HONESTLY_SCOPED | Wave 4: `TRUTH-004` PASS | — |
 | T-IPC-09 | 4 | `IpcRequest::UpdatePlaybackParams` | Inspector live drag (`inspector.rs`), Named Pipe | `daemon.rs` -> `post_pass.hlsl` & `post_pass.wgsl` (`to_uniform_bytes_with_yuv` + `self.crossfade`) | REAL | Wave 1: `TRUTH-011` PASS; readback GPU cả HLSL & WGSL đổi đúng hướng & mạnh | — |
 | T-IPC-10 | 9 | `IpcRequest::ApplyConfig` | `save_settings()`, `set_language()`, Named Pipe | `daemon.rs` -> `DaemonCmd::ReloadConfig` (re-activate khi đổi backend/hwaccel/renderer + tray + taskbar + autostart) | REAL | Wave 1 & 3: `TRUTH-003` & `TRUTH-023` PASS | — |
@@ -119,17 +119,17 @@
 | T-UI-06 | 9 | Library: Search / Tag chips / Favorites | `pages/library.rs` | `library.filter_entries` | REAL | Unit tests `library.rs` & `vela-ui` | — |
 | T-UI-07 | 8 | Library: Card thumbnail & tooltip lỗi / missing Relink & Remove | `pages/library.rs` | `safe_preview_stem()` hash ID > 64 ký tự; tooltip rõ khi thiếu `ffmpeg`; `relink_entry` & cài `ffmpeg` xóa `failed_previews` | REAL | `THUMB_LONG_VN_OK=True size=15182 dims=640,360` | — |
 | T-UI-08 | 9 | Inspector: Title / Tags / Favorite | `pages/inspector.rs` | `state.commit_inspector()` lưu xuống `library.json` | REAL | `vela-ui` tests + Vòng 8 | — |
-| T-UI-09 | 4 | Inspector: Volume slider | `pages/inspector.rs` | Đã disable trên UI kèm ghi chú `library.volume_unavailable` | HONESTLY_SCOPED | Wave 4: `TRUTH-012` PASS | v1.x nếu nối audio backend |
+| T-UI-09 | 4 | Inspector: Volume slider | `pages/inspector.rs` | Mở slider `Volume`; lưu `library.json` và gửi `ApplyConfig` khi thả kéo để `daemon.rs` cập nhật `entry_volume`; ghi chú trung thực giới hạn `1.00x` & `ffmpeg-pipe` | REAL | v1.1 Wave 4 (`TRUTH-012`): `truth_r4_audio_and_volume_path_is_stubbed_end_to_end` PASS | — |
 | T-UI-10 | 4 | Inspector: Speed / Brightness / Contrast / Saturation / Sharpness / Fit mode | `pages/inspector.rs` | `UpdatePlaybackParams` -> `post_pass.hlsl` & `post_pass.wgsl` (`to_uniform_bytes_with_yuv`) + `effective_cap_fps()` | REAL | Readback thật HLSL & WGSL + Wave 1 `TRUTH-011` PASS; custom `.wgsl` nhận `build_custom_shader_uniforms` (`TRUTH-009` PASS, `diff_t0_t1 > 0`) | — |
 | T-UI-11 | 8 | Inspector: Apply / Export `.vela` / Remove | `pages/inspector.rs`, `package.rs` | `PackageManifest` bổ sung 7 field `#[serde(default)]` (`tags`, `favorite`, `default_speed`, `default_brightness`, `default_contrast`, `default_saturation`, `default_sharpness`) kèm finite clamp | REAL | Wave 3: `TRUTH-022` PASS (`manifest_round_trip` & `truth_r8_library_crud_vela_security_cache_clear_and_addons_https`) | — |
 | T-UI-12 | 6 | Playlists: Tạo / Xóa / Shuffle / Interval (15m/1h/24h/Custom) / Chọn item | `pages/playlists.rs`, `daemon.rs` | Lưu `playlists.json` + `tick_playlists()` (mỗi 5s), `local_minute_of_day()` (`GetLocalTime`), `next_shuffle_seed()` động | REAL | Wave 3: `TRUTH-015` PASS | — |
-| T-UI-13 | 6 | Playlists: `ScheduleRule` & `MonitorAssignment` | `pages/playlists.rs` | Chỉ đọc tóm tắt; ghi chú trung thực `no UI editor in v1.0; edit playlists.json directly` (EN/VI) | HONESTLY_SCOPED | Wave 4: `TRUTH-016` PASS | v1.x nếu thêm form UI |
+| T-UI-13 | 6 | Playlists: `ScheduleRule` & `MonitorAssignment` | `pages/playlists.rs` | Đầy đủ thêm/xóa `ScheduleRule` (`HH:MM`, chọn thứ tùy chọn) & `MonitorAssignment` (màn hình từ `EngineState.monitors` hoặc nhập tay -> playlist/wallpaper); chặn trùng/sai, lưu atomic & gửi `ApplyConfig` | REAL | v1.1 Wave 2 (`TRUTH-016`): `validates_hhmm_schedules_assignments_and_legacy_json_compat` PASS | Đa luồng video độc lập theo từng màn vẫn giới hạn |
 | T-UI-14 | 9 | Settings: Nút Save | `pages/settings.rs` | `state.save_settings()` kiểm `config_locked`, ghi `config.toml`, gửi `IpcRequest::ApplyConfig` | REAL | `state.rs` unit tests PASS | — |
 | T-UI-15 | 9 | Addons: Check / Open folder / Cancel / Install / Install (no SHA-256) / Retry / Remove / Locate | `pages/addons.rs` | `state.rs` + `addons.rs` (`ureq NativeTls`, swap backup, https-only) | REAL | Vòng 8 + `state.rs` unit tests PASS | — |
 | T-UI-16 | 3 | Boost FPS: Chọn video / Browse / Target / Output res / Sharpen / Start / Cancel | `pages/addons.rs`, `boost_runner.rs`, `boost.rs` | `plan.rife_passes` chạy lặp 2x + `compute_safe_encode_fps`; `detected_display_size`, `detected_is_igpu`, `detected_vram_mb` từ hệ thống thật | REAL | Wave 2: `TRUTH-006` & `TRUTH-008` PASS | — |
 | T-UI-17 | 9 | Cache card: Usage bar / Clear Boost Cache / Open folder | `pages/addons.rs`, `boost_runner.rs` | `clear_cache_dir` + tự gọi `cleanup_lru_cache` sau `commit_boost_output` | REAL | Wave 4: `TRUTH-007` PASS | — |
 | T-UI-18 | 8 | Diagnostics: Active backend / Clear Preview Cache / Clear Boost Cache / Restore Wallpaper / Export System Report | `pages/diagnostics.rs`, `diagnostics.rs`, `state.rs` | `save_system_report()` ưu tiên `engine_active_backend`; `redact_personal_paths` che tên có dấu cách kể cả khi không có `\` cuối | REAL | Wave 3: `TRUTH-022` PASS | — |
-| T-UI-19 | 8 | Diagnostics: `Check updates now` | `pages/diagnostics.rs` | Checkbox & nút `Check now` đã disable khi `RELEASE_REPO_URL.is_none()` kèm `diagnostics.updates_unconfigured` | HONESTLY_SCOPED | Wave 4: `TRUTH-022` PASS | Gắn URL khi publish repo |
+| T-UI-19 | 8 | Diagnostics: `Check updates now` | `pages/diagnostics.rs` | Ô nhập `general.update_repo` (`owner/repo`) + nút `Save repo`; disable checkbox & `Check now` khi chưa cấu hình; chạy nền qua `ureq` + `NativeTls` khi hợp lệ | REAL | v1.1 Wave 2 (`TRUTH-022`): mock JSON & semver PASS | — |
 
 ### 3.5 System Tray (`crates/vela-engine/src/platform/windows/tray.rs` & `shell.rs`)
 
@@ -140,7 +140,7 @@
 | T-TRY-03 | 9 | `Next wallpaper` | Tray (`tray.rs:56,201`) | Gửi `DaemonCmd::NextWallpaper` | NEEDS_MANUAL | Đã xác minh core IPC (`T-IPC-04`, lưu ý `TRUTH-015`); kiểm bấm trực tiếp trên Tray Windows 10 (mục 16) | — |
 | T-TRY-04 | 9 | `Restore Windows wallpaper` | Tray (`tray.rs:58,204`) | Clear `active_wallpapers` + gửi `DaemonCmd::RestoreDefaultWallpaper` | NEEDS_MANUAL | Nối code đầy đủ; kiểm khôi phục nền gốc trên Windows 10 thật (mục 16) | — |
 | T-TRY-05 | 9 | `Quit` | Tray (`tray.rs:61,210`) | Set `TRAY_SHUTDOWN` + gửi `DaemonCmd::Shutdown` | NEEDS_MANUAL | Nối code đầy đủ; kiểm dọn icon tray + taskbar + tiến trình con trên Windows 10 (mục 16) | — |
-| T-TRY-06 | 4 | `TrayAction::ToggleMute` | Model `shell.rs` (ẩn khỏi menu thật) | Không hiện trên menu tray ở v1.0 do chưa có audio backend | HONESTLY_SCOPED | Wave 4: `TRUTH-012` PASS | v1.x nếu nối audio backend |
+| T-TRY-06 | 4 | `TrayAction::ToggleMute` | Tray (`tray.rs:TRAY_CMD_TOGGLE_MUTE`), Hotkey `WM_HOTKEY` | Hiện `Mute`/`Unmute` trên menu tray EN/VI; đảo `shared.muted` và gửi `DaemonCmd::SetMuted` | NEEDS_MANUAL | v1.1 Wave 4 (`TRUTH-012`): `builds_localized_en_and_vi_tray_menu_labels` (6 mục) + round-trip PASS; chờ kiểm bấm tay trên Win10 | — |
 | T-TRY-07 | 9 | Re-register sau `TaskbarCreated` | `tray.rs:314-318` | Gọi `add_tray_icon(hwnd)` + `reapply_taskbar_accent()` | NEEDS_MANUAL | Nối code đầy đủ; kiểm sau thao tác Restart `explorer.exe` trên Windows 10 (mục 16) | — |
 
 ## 4. Danh sách Ưu tiên Nghi vấn `STUB` / `PARTIAL` cho Vòng 2–9
@@ -318,20 +318,20 @@
 | Portable mode (`[2026]`, `&`, VN) | `portable.flag > exe_dir/config.toml > app_data/config.toml`; `auto_setup_addons` mặc định `false`; `find_system_binary_with_mode(_, true) == None` (dẫn chiếu `TRUTH-021` cho `addons_dir`/`cache_dir`) | `TR9_PORTABLE_OK` | `REAL` |
 | `start_engine` / `stop_engine` / `X` close / Pipe | `resolve_engine_exe_in_dir` chỉ tìm cùng thư mục (không fallback PATH); `stop_engine` báo lỗi thật trên pipe chết; `SingleInstanceGuard`, `nMaxInstances=8`, `PIPE_REJECT_REMOTE_CLIENTS`, `wake-on-shutdown`, `RestoreDefaultWallpaper` check `no_backup`; `shutdown_background_workers` dừng boost/addon nhưng không chờ thumbnail thread | `pipe.rs:45-46,116`, `state.rs:934-968,1074`, `daemon.rs:306-324,420-424`, `TRUTH-024` (`shutdown_waits_thumbs=false`) | `REAL` / `PARTIAL` |
 
-## 13. Tổng kết Số lượng theo Nhãn (Sau Truth Fix Loop Wave 1/4 -> 4/4 — 78 dòng, 0 trùng, 0 sót)
+## 13. Tổng kết Số lượng theo Nhãn (Sau Vela v1.1 `Hướng B + C` — 78 dòng, 0 trùng, 0 sót)
 
-> Kiểm chứng tự động bằng script tách cột `(?<!\\)\|` trên `docs/FEATURE_TRUTH_MATRIX.md` và đối chiếu trực tiếp với `config.rs` (32 field), `ipc.rs` (12 variants `IpcRequest`), `daemon.rs` (8 variants `DaemonCmd`), UI (`app.rs` & `pages/*.rs`, 19 nhóm) và `tray.rs` (7 mục gồm 5 menu + `ToggleMute` + `TaskbarCreated`).
+> Kiểm chứng tự động bằng script tách cột `(?<!\\)\|` trên `docs/FEATURE_TRUTH_MATRIX.md` và đối chiếu trực tiếp với `config.rs` (32 field), `ipc.rs` (12 variants `IpcRequest` gốc; v1.1 thêm `ToggleMute`), `daemon.rs` (8 variants `DaemonCmd` gốc; v1.1 thêm `SetMuted`/`SetMasterVolume`/`SessionLocked`), UI (`app.rs` & `pages/*.rs`, 19 nhóm) và `tray.rs` (7 mục gồm 6 menu + `TaskbarCreated`).
 
 | Phân nhóm | Tổng | `REAL` | `HONESTLY_SCOPED` | `PARTIAL` | `STUB` | `BROKEN` | `NEEDS_MANUAL` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 3.1 `Config` (`config.rs`) | 32 | 20 | 8 | 0 | 0 | 0 | 4 |
-| 3.2 `IpcRequest` (`ipc.rs`) | 12 | 9 | 3 | 0 | 0 | 0 | 0 |
+| 3.1 `Config` (`config.rs`) | 32 | 25 | 2 | 0 | 0 | 0 | 5 |
+| 3.2 `IpcRequest` (`ipc.rs`) | 12 | 11 | 1 | 0 | 0 | 0 | 0 |
 | 3.3 `DaemonCmd` (`daemon.rs`) | 8 | 7 | 1 | 0 | 0 | 0 | 0 |
-| 3.4 Giao diện `vela-ui` | 19 | 16 | 3 | 0 | 0 | 0 | 0 |
-| 3.5 System Tray (`tray.rs` / `shell.rs`) | 7 | 0 | 1 | 0 | 0 | 0 | 6 |
-| **Tổng cộng** | **78** | **52** | **16** | **0** | **0** | **0** | **10** |
+| 3.4 Giao diện `vela-ui` | 19 | 19 | 0 | 0 | 0 | 0 | 0 |
+| 3.5 System Tray (`tray.rs` / `shell.rs`) | 7 | 0 | 0 | 0 | 0 | 0 | 7 |
+| **Tổng cộng** | **78** | **62** | **4** | **0** | **0** | **0** | **12** |
 
-> Trước Fix Waves (Pure Audit Vòng 10/10): `REAL=26, PARTIAL=23, STUB=18, BROKEN=3, NEEDS_MANUAL=8`. Sau Fix Waves: `REAL=52, HONESTLY_SCOPED=16, NEEDS_MANUAL=10, PARTIAL=0, STUB=0, BROKEN=0`. Toàn bộ 24 mục `TRUTH-001..024` đã gỡ `#[ignore]` và pass.
+> Trước Fix Waves (Pure Audit Vòng 10/10): `REAL=26, PARTIAL=23, STUB=18, BROKEN=3, NEEDS_MANUAL=8`. Sau Truth Fix Loop v1.0: `REAL=52, HONESTLY_SCOPED=16, NEEDS_MANUAL=10, PARTIAL=0, STUB=0, BROKEN=0`. Sau Vela v1.1 (`Hướng B + C`): `REAL=62, HONESTLY_SCOPED=4, NEEDS_MANUAL=12, PARTIAL=0, STUB=0, BROKEN=0`.
 
 ## 14. Chỉ mục Đầy đủ `TRUTH-001..024` và Lệnh Chạy Lại
 
@@ -542,3 +542,49 @@ Toàn bộ 24 test `TRUTH-001..024` trong `crates/vela-core/tests/truth_r*.rs` v
 4. **Cảnh báo `speed_overdecode_hint`:** chọn video 60fps với `max_fps = 60`, kéo `Speed` từ `1.0x` lên `2.0x` -> xác nhận hiện dòng cảnh báo `~120 fps` dưới thanh `Speed` và `speed` không bị tự kẹp về `1.0x`.
 5. **Tạo `Optimize copy` với đường dẫn tiếng Việt / `[2026]`:** chọn video có dấu tiếng Việt và `[2026]` -> chọn `Match display 60fps` -> bấm `Create optimized copy` -> xác nhận tạo bản sao trong `cache\optimized\`, thêm vào Library, không sửa/xóa file gốc.
 6. **RAM, Video Decode & DLL thực tế khi đã đóng UI:** đặt `renderer = "auto"` trong `config.toml`, phát 4K60 ở `1.0x`, đóng cửa sổ UI bằng nút `X`, mở Task Manager / Process Explorer kiểm tra không còn `vulkan-1.dll`, `nvoglv64.dll`, `ow-graphics-vulkan.dll` trong tiến trình `Vela.exe --daemon --portable` và đối chiếu RAM / `Video Decode %` khi chuyển `Pause`.
+
+## 20. Nâng cấp Vela v1.1 (`Hướng B + Hướng C`, Wave 1/4 -> 4/4)
+
+| Wave | Hạng mục | Thay đổi chính & Test | Giới hạn trung thực v1.1 |
+| --- | --- | --- | --- |
+| 1/4 (B) | Library metadata & Inspector layout | `LibraryEntry` thêm `#[serde(default)] width/height/file_size_bytes`; `format_entry_meta_line` hiển thị `Video · 3840x2160 · 60fps · 63.7 MB` (ẩn `None`/`0x0`); `Apply`/`Export .vela`/`Remove` chuyển lên ngay dưới slider; `Optimize copy` nằm trong card viền riêng phía dưới kèm nút `Open Addons & Cache` khi thiếu `ffmpeg` | Video cũ chỉ tự probe kích thước 1 lần mỗi phiên (`meta_probed_ids`) tránh lặp spawn |
+| 2/4 (C1) | Playlists Editor (`TRUTH-016`) & Update check (`TRUTH-022`) | Thêm `days_of_week` (`#[serde(default)]`, `0=CN..6=T7`), `parse_hhmm`/`format_hhmm`, `add/remove_schedule_rule`, `add/remove_monitor_assignment`, `EngineState.monitors`, form UI đầy đủ trong `pages/playlists.rs` & nối `local_weekday_sun0()` ở `daemon.rs`. Thêm `#[serde(default)] general.update_repo` (`owner/repo`), `validate_github_repo_slug`, `parse_semver_tuple`, `check_github_updates_live` (`ureq NativeTls`), poll nền trong `app.rs` | `MonitorAssignment` áp dụng cho chọn playlist; nhiều luồng video độc lập theo từng màn vẫn giới hạn; `update_repo` mặc định `None` (không bịa URL) |
+| 3/4 (C2) | Global Hotkeys & `Win+L` Lock Pause (`TRUTH-019`) | Đưa `parse_hotkey`/`format_hotkey`/`validate_hotkey_map` về `vela_core::hotkeys`; gắn `RegisterHotKey`/`UnregisterHotKey`/`WM_HOTKEY` + `WTSRegisterSessionNotification`/`WTSUnRegisterSessionNotification`/`WM_WTSSESSION_CHANGE` trong `tray.rs`; thêm `#[serde(default = true)] pause_on_lock` + `LockPauseState` trong `guard.rs`; mở cấu hình phím tắt ở `Settings -> Performance` | Cần kiểm bấm phím toàn cục & `Win+L` thực tế trên Win10 (`NEEDS_MANUAL`); phím đã bị app khác chiếm chỉ log cảnh báo |
+| 4/4 (C3) | MF/WASAPI Audio & Auto-Mute (`TRUTH-012`) | Thêm `platform/windows/audio.rs` (thread MF PCM + WASAPI render buffer giới hạn độc lập với D3D11/MF video); thêm `IpcRequest::ToggleMute` + `TRAY_CMD_TOGGLE_MUTE` (`Mute`/`Unmute`); nối `entry.volume`, `master_volume`, `muted`, `auto_mute_fullscreen`, và WASAPI `IAudioSessionManager2` + `IAudioMeterInformation` (poll 750ms khi âm thanh bật, bỏ qua PID của Vela) | Tự tắt tiếng khi `speed != 1.00x` (chưa có kéo giãn giữ cao độ); nhánh `ffmpeg-pipe` WebM/MKV chưa bật âm thanh ở v1.1 |
+
+> Tổng kết số lượng sau v1.1 (cùng 78 dòng chuẩn): `REAL=62, HONESTLY_SCOPED=4, NEEDS_MANUAL=12, PARTIAL=0, STUB=0, BROKEN=0` (đã cộng `+10 REAL`, `+2 NEEDS_MANUAL`, `-12 HONESTLY_SCOPED`; xác minh lại bằng script tách cột sau Wave 4).
+
+### 20.1 QA Deep Audit Sign-off (`Vòng 1/6 -> 6/6`, [QA_V1_1_DEEP_AUDIT.md](QA_V1_1_DEEP_AUDIT.md))
+
+- Đã sửa trọn bộ **`18` mục (`V11-BUG-001`..`V11-BUG-017`, gồm `004a`/`004b`: `2 P0`, `10 P1`, `6 P2`, `0` còn mở)**, qua cổng kiểm duyệt `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, **`257 passed / 0 failed / 1 ignored`**, và dry-run `single-file-portable` (`Vela.exe` tạm `20,153,856 B`, `SUBSYSTEM=2`, `I18N_INCLUDE_STR=2`, `273/273` EN/VI, `auto`: `BOOT_MS=1227 / SHUT_MS=100`, `vulkan`: `BOOT_MS=119 / SHUT_MS=74`, `vk=gl=ow=False`, `EXIT_CODE=0`).
+- **Lưu ý cấu hình & cập nhật bản `dist\`:**
+  - `dist\config.toml` hiện vẫn đặt `renderer = "vulkan"`. Daemon đã không còn nạp Vulkan/GL lúc boot (`vk=gl=ow=False`), nhưng khi phát wallpaper nên đổi `renderer = "vulkan"` về `"auto"` nếu muốn tránh nạp `vulkan-1.dll`, `nvoglv64.dll`, `ow-graphics-vulkan.dll` trong lúc phát.
+  - Sau khi thoát `Vela.exe` đang chạy, cập nhật bản phát hành bằng: `.\scripts\package-portable.ps1 -SingleFile -SingleFileOutDir dist` (hoặc bỏ `-SingleFileOutDir dist` để cập nhật `test\Vela.exe`).
+- **Checklist kiểm tay trực tiếp còn lại (`NEEDS_MANUAL`):**
+  1. Âm thanh loa thật trên video native MP4 ở `speed = 1.00x` (bao gồm loop qua EOF sau fix `VT_I8 = 0`), tự tắt khi `speed != 1.00x` và tự mở lại khi về `1.00x`, rút/đổi tai nghe mặc định (backoff 5 lần retry + `ReloadConfig`).
+  2. Auto-mute khi mở game fullscreen (`FC ONLINE`) và khi app khác phát âm thanh.
+  3. Phím tắt toàn cục (`Ctrl+Alt+P/Right/M`, đổi/xóa trong `Settings`) và `Win+L` (`pause_on_lock` + pause tay khi đang khóa).
+  4. Taskbar `Clear #000000 @ 0%` (trong suốt sạch, không xanh `#4A51A8`) trên Windows 10 `19045.2965` cùng `Blur`/`Acrylic` và `Default when maximized`.
+  5. Do `--probe-mf` ẩn stdout dưới `WINDOWS_GUI(2)`, mọi xác nhận chất lượng hình ảnh/âm thanh đầu-cuối cần quan sát trực tiếp khi chạy `Vela.exe` thật (lưu ý thêm clip 4K60 tổng hợp `0.25 MB` ở Vòng 5 chỉ kiểm hồi quy DLL/Thread, không thay thế video 4K60 thực tế nặng).
+
+## 21. Chốt Shoelace QA 20/20 ([QA_SHOELACE_20R.md](QA_SHOELACE_20R.md))
+
+- **Tổng kết:** Đã sửa **`98` lỗi thật (`0 P0 / 72 P1 / 26 P2`, `0` còn mở)** qua 20 vòng đối chiếu 2 chiều (`SL-BUG-001`..`SL-BUG-098`).
+- **Cổng kiểm duyệt cuối (`R20/20`):** `cargo fmt --check` (`0`), `cargo clippy --workspace --all-targets -- -D warnings` (`0`), **`336 passed / 0 failed / 1 ignored`** (`vela-core 157/0/1`, `vela-engine 122/0/0`, `vela-ui 57/0/0`), `REAL_PROD_UNWRAP_EXPECT=0`, `UNSAFE_OUTSIDE_WIN=1` (`crates/vela-core/src/error.rs:37`), `EXIT_ZERO=0`, `WORKING_SET_TRIM=0`, `LOCALE_EN=259 LOCALE_VI=259` (`0` `!`, `I18N_INCLUDE_STR=2`).
+- **Soak 20 chu kỳ cô lập & Single-File dry-run:**
+  - `sl_r20_soak_20_cycles_ipc_state_and_metrics`: `HANDLES=160` cố định (`Δ=0`), `THREADS=5` cố định (`Δ=0`), `WS_MB=10.90..11.27`, `PRIV_MB=2.06..2.35`, `STOP_MS=5..6`.
+  - `target\release\vela-ui.exe` (`single-file-portable`, `20,271,104 B`, `PE_SUBSYSTEM=2`) chạy từ `%TEMP%\sl_r20_sf_đẹp [2026] & '1'\Vela.exe`: `CLI_EXIT help=0 bogus=2 bench_only=2 probe=0`; `auto` (`BOOT_MS=902`, `WS=12.33 MB`, `H=236`, `Th=6`, `vk=gl=ow=False`, `SHUT_MS=37`, `EXIT_CODE=0`); `vulkan` (`BOOT_MS=141`, `WS=12.31 MB`, `H=236`, `Th=6`, `vk=gl=ow=False`, `SHUT_MS=0`, `EXIT_CODE=0`).
+
+| Phân nhóm | Hạng mục tiêu biểu | Trạng thái |
+| --- | --- | --- |
+| **Verified Runtime** | IPC framing & single-instance (`vela-engine` pipe + `vela-ui` `File::try_lock()`), CLI routing trước lock (`SL-BUG-098`), atomic config/library/playlist/backup/BOM, DXGI-light probe (`vk=gl=ow=False`), `MF_MT_MINIMUM_DISPLAY_APERTURE` & `MF_MT_PIXEL_ASPECT_RATIO`, `wgpu` error scopes & `min_binding_size=80`, `Boost FPS` / `Optimize copy`, Addons HTTPS redirect/8 MiB cap/zip symlink & dup guard, `i18n` BOM + single-pass `t_args` (`259/259`), WCAG AA contrast (`Palette::accent_text`) | Đã kiểm chứng tự động + dry-run cô lập |
+| **Degraded (Graceful Fallback)** | `MF` thiếu codec (`0xC00D5212` HEVC) hoặc lỗi tạo thiết bị -> hạ sang `ffmpeg-pipe` (`d3d11va` -> `sw`) kèm backoff; `crash_guard` hạ renderer; `UiInstanceLock` fail-open nếu thư mục read-only | Hành vi dự phòng an toàn, có log cảnh báo |
+| **Disabled v1.0** | `DisplayMode::{Clone, Span}`, `display.crossfade_ms`, âm thanh nhánh `ffmpeg-pipe` (WebM/MKV) và âm thanh khi `speed != 1.00x` | Đã khóa / ghi chú trung thực trên UI & tài liệu |
+| **Honest Limit (`NEEDS_MANUAL`)** | `MonitorAssignment` mới dùng cho chọn playlist (chưa mở nhiều luồng video độc lập theo từng màn); chưa tự động kiểm được loa WASAPI thật, game fullscreen `FC ONLINE`, phím tắt toàn cục & `Win+L`, Taskbar `Shell_TrayWnd` thật, hotplug cáp màn/DPI `150%`/restart `explorer.exe`, internet GitHub API/TLS thật, và tràn pixel `eframe` ở `840x560`/`1920x1080` | Cần người dùng kiểm tay trên Windows 10 sau khi chép bản `Vela.exe` mới |
+
+### Checklist kiểm tay nhanh Windows 10 (sau khi thoát Vela và đóng gói bản mới)
+1. Cập nhật binary: `.\scripts\package-portable.ps1 -SingleFile` (`test\Vela.exe`) hoặc thêm `-SingleFileOutDir dist` (`dist\Vela.exe`).
+2. Mở `Vela.exe` -> bấm `Start engine` -> double-click `Open Vela` từ Tray (xác nhận không mở 2 cửa sổ UI trùng nhau).
+3. Kiểm `Taskbar`: `Clear #000000 @ 0%` (trong suốt sạch), `Blur`, `Acrylic`, và `Default when maximized`.
+4. Kiểm video MP4 ở `1.00x` (âm thanh, loop EOF, đổi `speed != 1.00x` tự tắt tiếng rồi về `1.00x`), game fullscreen (`FC ONLINE`), `Win+L`, và phím tắt toàn cục.
+5. Kiểm Dark/Light theme (nút `Apply`, lỗi Update Check ở `Diagnostics`), chuyển `EN`/`VI`, và đóng UI bằng `X` rồi kiểm `Task Manager` xác nhận `vk=gl=ow=False` khi `renderer = "auto"`.

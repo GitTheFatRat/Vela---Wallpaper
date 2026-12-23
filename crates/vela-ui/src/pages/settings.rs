@@ -120,7 +120,7 @@ fn show_displays(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
         });
     ui.add_enabled(
         false,
-        egui::Slider::new(&mut state.settings.crossfade_ms, 0..=2000)
+        egui::Slider::new(&mut state.settings.crossfade_ms, 0..=5000)
             .text(state.catalog.t("settings.display.crossfade")),
     );
     ui.colored_label(
@@ -130,36 +130,26 @@ fn show_displays(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
 
     ui.separator();
     ui.label(state.catalog.t("settings.audio.title"));
-    ui.colored_label(
-        palette.text_muted,
-        egui::RichText::new(state.catalog.t("library.volume_unavailable")).size(11.0),
-    );
-    ui.add_enabled(
-        false,
+    ui.add(
         egui::Slider::new(&mut state.settings.master_volume, 0.0..=1.0)
             .custom_formatter(|v, _| format!("{:.0}%", (v * 100.0).round()))
             .text(state.catalog.t("settings.audio.master_volume")),
     );
-    ui.add_enabled(
-        false,
-        egui::Checkbox::new(
-            &mut state.settings.muted,
-            state.catalog.t("settings.audio.muted"),
-        ),
+    ui.checkbox(
+        &mut state.settings.muted,
+        state.catalog.t("settings.audio.muted"),
     );
-    ui.add_enabled(
-        false,
-        egui::Checkbox::new(
-            &mut state.settings.auto_mute_fullscreen,
-            state.catalog.t("settings.audio.auto_mute_fullscreen"),
-        ),
+    ui.checkbox(
+        &mut state.settings.auto_mute_fullscreen,
+        state.catalog.t("settings.audio.auto_mute_fullscreen"),
     );
-    ui.add_enabled(
-        false,
-        egui::Checkbox::new(
-            &mut state.settings.auto_mute_other_audio,
-            state.catalog.t("settings.audio.auto_mute_other"),
-        ),
+    ui.checkbox(
+        &mut state.settings.auto_mute_other_audio,
+        state.catalog.t("settings.audio.auto_mute_other"),
+    );
+    ui.colored_label(
+        palette.text_muted,
+        egui::RichText::new(state.catalog.t("library.volume_unavailable")).size(11.0),
     );
 
     ui.separator();
@@ -279,6 +269,10 @@ fn show_performance(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
         &mut state.settings.battery_saver_pause,
         state.catalog.t("settings.performance.battery_saver_pause"),
     );
+    ui.checkbox(
+        &mut state.settings.pause_on_lock,
+        state.catalog.t("settings.performance.pause_on_lock"),
+    );
 
     ui.separator();
     ui.label(state.catalog.t("settings.performance.blacklist"));
@@ -308,6 +302,101 @@ fn show_performance(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
         state.settings.process_blacklist.remove(idx);
     }
     ui.add_space(6.0);
+    show_hotkeys_section(ui, state, palette);
+}
+
+fn show_hotkey_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    palette: Palette,
+    invalid_msg: &str,
+    cross_err: Option<&str>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        ui.add(egui::TextEdit::singleline(value).desired_width(140.0));
+        if let Err(err) = vela_core::hotkeys::parse_hotkey(value) {
+            ui.colored_label(
+                palette.danger,
+                egui::RichText::new(format!("{invalid_msg}: {err}")).size(11.0),
+            );
+        } else if let Some(msg) = cross_err {
+            ui.colored_label(
+                palette.danger,
+                egui::RichText::new(format!("{invalid_msg}: {msg}")).size(11.0),
+            );
+        }
+    });
+}
+
+fn show_hotkeys_section(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
+    ui.separator();
+    ui.strong(state.catalog.t("settings.hotkeys.title"));
+    ui.checkbox(
+        &mut state.settings.hotkeys_enabled,
+        state.catalog.t("settings.hotkeys.enable"),
+    );
+    let invalid_msg = state.catalog.t("settings.hotkeys.invalid");
+    let map_err = if state.settings.hotkeys_enabled {
+        state
+            .settings
+            .validate_hotkeys()
+            .err()
+            .map(|(act, err)| (act, err.to_string()))
+    } else {
+        None
+    };
+    let err_for = |action: &str| {
+        map_err
+            .as_ref()
+            .filter(|(act, _)| act == action)
+            .map(|(_, msg)| msg.as_str())
+    };
+    ui.add_enabled_ui(state.settings.hotkeys_enabled, |ui| {
+        show_hotkey_row(
+            ui,
+            state.catalog.t("settings.hotkeys.pause"),
+            &mut state.settings.hotkey_pause,
+            palette,
+            invalid_msg,
+            err_for(vela_core::hotkeys::HOTKEY_PAUSE),
+        );
+        show_hotkey_row(
+            ui,
+            state.catalog.t("settings.hotkeys.next"),
+            &mut state.settings.hotkey_next,
+            palette,
+            invalid_msg,
+            err_for(vela_core::hotkeys::HOTKEY_NEXT),
+        );
+        show_hotkey_row(
+            ui,
+            state.catalog.t("settings.hotkeys.mute"),
+            &mut state.settings.hotkey_mute,
+            palette,
+            invalid_msg,
+            err_for(vela_core::hotkeys::HOTKEY_MUTE),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .small_button(state.catalog.t("settings.hotkeys.defaults"))
+                .clicked()
+            {
+                state.settings.hotkey_pause = vela_core::hotkeys::DEFAULT_HOTKEY_PAUSE.to_string();
+                state.settings.hotkey_next = vela_core::hotkeys::DEFAULT_HOTKEY_NEXT.to_string();
+                state.settings.hotkey_mute = vela_core::hotkeys::DEFAULT_HOTKEY_MUTE.to_string();
+            }
+            if ui
+                .small_button(state.catalog.t("settings.hotkeys.clear"))
+                .clicked()
+            {
+                state.settings.hotkey_pause.clear();
+                state.settings.hotkey_next.clear();
+                state.settings.hotkey_mute.clear();
+            }
+        });
+    });
     ui.colored_label(
         palette.text_muted,
         egui::RichText::new(state.catalog.t("settings.performance.v1_scope_note")).size(11.0),

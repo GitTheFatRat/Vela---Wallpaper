@@ -31,6 +31,54 @@ pub fn normalize_accent_gradient_color(state: u32, abgr: u32) -> u32 {
     }
 }
 
+/// Pure classifier determining whether a top-level window should force `opaque_when_maximized`.
+///
+/// Rejects hidden, DWM-cloaked (other Virtual Desktop / suspended UWP), minimized (`WS_MAXIMIZE`
+/// stays set on Win10 after minimize), tool windows, and shell/Start/Action Center overlays.
+pub fn is_maximizer_candidate(
+    visible: bool,
+    cloaked: bool,
+    iconic: bool,
+    ex_style: u32,
+    class: &str,
+    is_zoomed: bool,
+    covers_monitor: bool,
+) -> bool {
+    const WS_EX_TOOLWINDOW_BIT: u32 = 0x0000_0080;
+    visible
+        && !cloaked
+        && !iconic
+        && (ex_style & WS_EX_TOOLWINDOW_BIT) == 0
+        && !crate::platform::desktop::is_shell_overlay_class(class)
+        && (is_zoomed || covers_monitor)
+}
+
+/// Pure multi-monitor taskbar apply planner; returns `(applied_count, failed_count)`.
+pub fn apply_taskbar_config_with_ops(
+    cfg: &TaskbarConfig,
+    taskbars: &[(usize, usize)],
+    maximized_monitors: &std::collections::HashSet<usize>,
+    mut apply_fn: impl FnMut(usize, u32, u32, u32) -> bool,
+) -> (usize, usize) {
+    let mut ok_count = 0usize;
+    let mut fail_count = 0usize;
+    for &(hwnd, hmon) in taskbars {
+        let has_max = cfg.opaque_when_maximized
+            && cfg.style != vela_core::config::TaskbarStyle::Off
+            && maximized_monitors.contains(&hmon);
+        let eff_style = resolve_monitor_taskbar_style(cfg, has_max);
+        let (state, raw_abgr) = build_taskbar_accent_policy(eff_style, cfg.tint_color, cfg.opacity);
+        let abgr = normalize_accent_gradient_color(state, raw_abgr);
+        let flags = accent_flags_for_policy(state, abgr);
+        if apply_fn(hwnd, state, flags, abgr) {
+            ok_count += 1;
+        } else {
+            fail_count += 1;
+        }
+    }
+    (ok_count, fail_count)
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
@@ -53,8 +101,8 @@ mod imp {
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowExW, GetClassNameW, GetWindowLongW, GetWindowRect, IsWindowVisible,
-        IsZoomed, GWL_EXSTYLE, GWL_STYLE, WS_EX_TOOLWINDOW, WS_POPUP,
+        EnumWindows, FindWindowExW, GetClassNameW, GetWindowLongW, GetWindowRect, IsIconic,
+        IsWindowVisible, IsZoomed, GWL_EXSTYLE, GWL_STYLE, WS_POPUP,
     };
 
     use super::*;
@@ -95,6 +143,7 @@ mod imp {
 
     static CURRENT_CFG: Mutex<Option<TaskbarConfig>> = Mutex::new(None);
     static WARNED_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+    static WARNED_WCA_FAILED: AtomicBool = AtomicBool::new(false);
     static WARNED_WIN11: AtomicBool = AtomicBool::new(false);
     static WARNED_TRANSPARENCY_OFF: AtomicBool = AtomicBool::new(false);
 
@@ -190,9 +239,10 @@ mod imp {
             }
         }
         let mr = mi.rcMonitor;
-        let ow = (wr.right.min(mr.right) - wr.left.max(mr.left)).max(0) as i64;
-        let oh = (wr.bottom.min(mr.bottom) - wr.top.max(mr.top)).max(0) as i64;
-        let ma = ((mr.right - mr.left).max(1) as i64) * ((mr.bottom - mr.top).max(1) as i64);
+        let ow = (wr.right.min(mr.right).saturating_sub(wr.left.max(mr.left))).max(0) as i64;
+        let oh = (wr.bottom.min(mr.bottom).saturating_sub(wr.top.max(mr.top))).max(0) as i64;
+        let ma = (mr.right.saturating_sub(mr.left).max(1) as i64)
+            * (mr.bottom.saturating_sub(mr.top).max(1) as i64);
         ow * oh >= (ma * 99) / 100
     }
 
@@ -276,30 +326,32 @@ mod imp {
     unsafe extern "system" fn enum_maximized_monitors_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         // SAFETY: `lparam` points to a live `HashSet<usize>` for the duration of `EnumWindows`.
         let monitors = unsafe { &mut *(lparam as *mut HashSet<usize>) };
-        // SAFETY: Queries standard visibility on enumerated top-level window.
-        if unsafe { IsWindowVisible(hwnd) } == 0 || is_window_cloaked(hwnd) {
+        // SAFETY: Queries standard visibility and minimized state on enumerated top-level window.
+        let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+        if !visible {
             return 1;
         }
+        // SAFETY: Checks minimized state (`IsZoomed` stays true on minimized Win10 windows).
+        let iconic = unsafe { IsIconic(hwnd) } != 0;
+        let cloaked = is_window_cloaked(hwnd);
         // SAFETY: Reads extended window style; skip tool overlays.
         let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-        if (ex_style & WS_EX_TOOLWINDOW) != 0 {
-            return 1;
-        }
         let class = window_class_name(hwnd);
-        if matches!(
-            class.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        ) {
-            return 1;
-        }
         // SAFETY: Maps candidate window handle to nearest monitor handle.
         let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         if hmon.is_null() {
             return 1;
         }
         // SAFETY: Checks maximized state or borderless `WS_POPUP` fullscreen covering monitor.
-        let is_max = unsafe { IsZoomed(hwnd) } != 0;
-        if is_max || is_fullscreen_popup_covering_monitor(hwnd, hmon) {
+        let is_zoomed = unsafe { IsZoomed(hwnd) } != 0;
+        let covers = if !iconic && !cloaked && !is_zoomed {
+            is_fullscreen_popup_covering_monitor(hwnd, hmon)
+        } else {
+            false
+        };
+        if is_maximizer_candidate(
+            visible, cloaked, iconic, ex_style, &class, is_zoomed, covers,
+        ) {
             monitors.insert(hmon as usize);
         }
         1
@@ -317,14 +369,13 @@ mod imp {
         set
     }
 
-    fn apply_accent_to_hwnd(
+    fn apply_accent_raw(
         func: SetWindowCompositionAttributeFn,
         hwnd: HWND,
         state: u32,
-        abgr: u32,
+        flags: u32,
+        gradient_color: u32,
     ) -> bool {
-        let gradient_color = normalize_accent_gradient_color(state, abgr);
-        let flags = accent_flags_for_policy(state, gradient_color);
         let mut policy = AccentPolicy {
             accent_state: state,
             accent_flags: flags,
@@ -372,21 +423,25 @@ mod imp {
         } else {
             HashSet::new()
         };
-        for hwnd in collect_taskbar_hwnds() {
-            // SAFETY: Maps live taskbar handle to its monitor handle.
-            let has_max = if cfg.opaque_when_maximized && cfg.style != TaskbarStyle::Off {
+        let taskbars: Vec<(usize, usize)> = collect_taskbar_hwnds()
+            .into_iter()
+            .map(|hwnd| {
+                // SAFETY: Maps live taskbar handle to its monitor handle.
                 let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-                max_mons.contains(&(hmon as usize))
-            } else {
-                false
-            };
-            let eff_style = resolve_monitor_taskbar_style(cfg, has_max);
-            let (state, abgr) = build_taskbar_accent_policy(eff_style, cfg.tint_color, cfg.opacity);
-            if !apply_accent_to_hwnd(func, hwnd, state, abgr)
-                && !WARNED_UNAVAILABLE.swap(true, Ordering::Relaxed)
-            {
-                tracing::warn!("SetWindowCompositionAttribute returned false for taskbar window");
-            }
+                (hwnd as usize, hmon as usize)
+            })
+            .collect();
+        let (ok_count, fail_count) =
+            apply_taskbar_config_with_ops(cfg, &taskbars, &max_mons, |hwnd, state, flags, abgr| {
+                apply_accent_raw(func, hwnd as HWND, state, flags, abgr)
+            });
+        if fail_count > 0 && !WARNED_WCA_FAILED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                fail_count,
+                "SetWindowCompositionAttribute returned false for taskbar window"
+            );
+        } else if fail_count == 0 && ok_count > 0 {
+            WARNED_WCA_FAILED.store(false, Ordering::Relaxed);
         }
     }
 
@@ -535,5 +590,167 @@ mod policy_tests {
         assert_eq!(normalize_accent_gradient_color(2, 0x8000_0000), 0x8000_0000);
         assert_eq!(normalize_accent_gradient_color(3, 0x0000_0000), 0x0000_0000);
         assert_eq!(normalize_accent_gradient_color(0, 0x0000_0000), 0x0000_0000);
+    }
+
+    #[test]
+    fn sl_r16_taskbar_accent_bounds_abgr_multimon_and_minimized_dwm() {
+        use std::collections::HashSet;
+        use vela_core::config::{build_taskbar_accent_policy, TaskbarConfig, TaskbarStyle};
+
+        use super::{apply_taskbar_config_with_ops, is_maximizer_candidate};
+
+        // 1. All styles & opacity boundaries (0, 1, 50, 100, >100) + R<->B ABGR check.
+        let cfg_zero = TaskbarConfig {
+            style: TaskbarStyle::Clear,
+            tint_color: [0, 0, 0],
+            opacity: 0,
+            opaque_when_maximized: true,
+        };
+        let mut captured = Vec::new();
+        let max_mon1: HashSet<usize> = [101usize].into_iter().collect();
+        let (ok, fail) = apply_taskbar_config_with_ops(
+            &cfg_zero,
+            &[(1, 101), (2, 202)],
+            &max_mon1,
+            |hwnd, state, flags, abgr| {
+                captured.push((hwnd, state, flags, abgr));
+                true
+            },
+        );
+        assert_eq!((ok, fail), (2, 0));
+        // Monitor 1 maximized -> Off; Monitor 2 clear -> Clear #000000@0% => 0x00FF_FFFF + flags=0x02.
+        assert_eq!(captured[0], (1, 0, 0, 0));
+        assert_eq!(captured[1], (2, 2, 0x02, 0x00FF_FFFF));
+        // Config itself remains untouched ([0, 0, 0], opacity 0).
+        assert_eq!(cfg_zero.tint_color, [0, 0, 0]);
+        assert_eq!(cfg_zero.opacity, 0);
+
+        // #000000@1% -> alpha 3 (0x0300_0000), NOT rewritten to 0x00FF_FFFF.
+        let (st1, abgr1) = build_taskbar_accent_policy(TaskbarStyle::Clear, [0, 0, 0], 1);
+        assert_eq!((st1, abgr1), (2, 0x0300_0000));
+        assert_eq!(
+            super::normalize_accent_gradient_color(st1, abgr1),
+            0x0300_0000
+        );
+        let (st30, abgr30) = build_taskbar_accent_policy(TaskbarStyle::Clear, [0, 0, 0], 30);
+        assert_eq!(st30, 2);
+        assert_eq!(abgr30 & 0x00FF_FFFF, 0);
+        assert!(abgr30 >> 24 >= 75);
+        // Orange-red [255, 64, 16] packs as ABGR 0xAABBGGRR (R=0xFF low byte, B=0x10 byte 2).
+        let (stb, abgr_rgb) = build_taskbar_accent_policy(TaskbarStyle::Blur, [255, 64, 16], 100);
+        assert_eq!((stb, abgr_rgb), (3, 0xFF10_40FF));
+        let (stb_over, abgr_over) =
+            build_taskbar_accent_policy(TaskbarStyle::Blur, [255, 64, 16], 250);
+        assert_eq!((stb_over, abgr_over), (3, 0xFF10_40FF));
+        let (sta0, abgr_a0) = build_taskbar_accent_policy(TaskbarStyle::Acrylic, [1, 1, 1], 0);
+        assert_eq!((sta0, abgr_a0), (4, 0x0101_0101));
+        assert_eq!(
+            build_taskbar_accent_policy(TaskbarStyle::Clear, [255, 255, 255], 50).1 & 0x00FF_FFFF,
+            0x00FF_FFFF
+        );
+
+        // 2. Explorer unavailable (empty HWNDs) and SetWindowCompositionAttribute failure return cleanly.
+        assert_eq!(
+            apply_taskbar_config_with_ops(&cfg_zero, &[], &max_mon1, |_, _, _, _| true),
+            (0, 0)
+        );
+        assert_eq!(
+            apply_taskbar_config_with_ops(
+                &cfg_zero,
+                &[(1, 101), (2, 202)],
+                &max_mon1,
+                |_, _, _, _| false
+            ),
+            (0, 2)
+        );
+
+        // 3. Restoring Off sets (0, 0, 0) on every taskbar window symmetrically.
+        let mut restored = Vec::new();
+        let off = TaskbarConfig::default();
+        let _ =
+            apply_taskbar_config_with_ops(&off, &[(1, 101), (2, 202)], &max_mon1, |h, s, f, a| {
+                restored.push((h, s, f, a));
+                true
+            });
+        assert_eq!(restored, vec![(1, 0, 0, 0), (2, 0, 0, 0)]);
+
+        // 4. DWM / UWP cloaked / minimized (iconic+zoomed) / Start Menu / Action Center filters.
+        assert!(is_maximizer_candidate(
+            true,
+            false,
+            false,
+            0,
+            "Chrome_WidgetWin_1",
+            true,
+            false
+        ));
+        assert!(is_maximizer_candidate(
+            true,
+            false,
+            false,
+            0,
+            "ApplicationFrameWindow",
+            true,
+            false
+        ));
+        assert!(is_maximizer_candidate(
+            true, false, false, 0, "GameWnd", false, true
+        ));
+        // Minimized maximized window on Win10 still has IsZoomed == true -> MUST be rejected.
+        assert!(!is_maximizer_candidate(
+            true,
+            false,
+            true,
+            0,
+            "Chrome_WidgetWin_1",
+            true,
+            true
+        ));
+        // Cloaked UWP / other virtual desktop window -> MUST be rejected.
+        assert!(!is_maximizer_candidate(
+            true,
+            true,
+            false,
+            0,
+            "ApplicationFrameWindow",
+            true,
+            true
+        ));
+        // Hidden or WS_EX_TOOLWINDOW -> MUST be rejected.
+        assert!(!is_maximizer_candidate(
+            false,
+            false,
+            false,
+            0,
+            "Chrome_WidgetWin_1",
+            true,
+            true
+        ));
+        assert!(!is_maximizer_candidate(
+            true,
+            false,
+            false,
+            0x80,
+            "OverlayWnd",
+            true,
+            true
+        ));
+        // Shell/Start/Action Center/Alt+Tab overlays -> MUST be rejected.
+        for shell_cls in [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "Windows.UI.Core.CoreWindow",
+            "Shell_InputSwitchTopLevelWindow",
+            "ForegroundStaging",
+            "MultitaskingViewFrame",
+            "NotifyIconOverflowWindow",
+        ] {
+            assert!(
+                !is_maximizer_candidate(true, false, false, 0, shell_cls, true, true),
+                "expected shell class rejected: {shell_cls}"
+            );
+        }
     }
 }

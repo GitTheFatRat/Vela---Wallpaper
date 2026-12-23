@@ -8,6 +8,7 @@ mod imp {
     use std::ptr::null_mut;
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
@@ -106,6 +107,21 @@ mod imp {
         Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 
+    fn is_window_cloaked(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+        let mut cloaked: u32 = 0;
+        // SAFETY: Queries standard `DWMWA_CLOAKED` attribute into a 4-byte stack `u32`.
+        #[allow(unsafe_code)]
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        hr == 0 && cloaked != 0
+    }
+
     /// Returns true if a non-shell foreground window is maximized or covers the monitor work area.
     pub fn is_desktop_occluded() -> bool {
         // SAFETY: Reads current foreground HWND via public Win32 API.
@@ -116,7 +132,7 @@ mod imp {
         }
         // SAFETY: Queries minimized state of the foreground window.
         #[allow(unsafe_code)]
-        if unsafe { IsIconic(hwnd) } != 0 {
+        if unsafe { IsIconic(hwnd) } != 0 || is_window_cloaked(hwnd) {
             return false;
         }
         let mut class_buf = [0u16; 64];
@@ -125,10 +141,7 @@ mod imp {
         let clen = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
         if clen > 0 {
             let cls = String::from_utf16_lossy(&class_buf[..clen as usize]);
-            if matches!(
-                cls.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            ) {
+            if crate::platform::desktop::is_shell_overlay_class(cls.as_str()) {
                 return false;
             }
         }
@@ -176,12 +189,18 @@ mod imp {
             return false;
         }
         let work = info.rcWork;
-        let overlap_w =
-            (win_rect.right.min(work.right) - win_rect.left.max(work.left)).max(0) as i64;
-        let overlap_h =
-            (win_rect.bottom.min(work.bottom) - win_rect.top.max(work.top)).max(0) as i64;
-        let work_area =
-            ((work.right - work.left).max(1) as i64) * ((work.bottom - work.top).max(1) as i64);
+        let overlap_w = (win_rect
+            .right
+            .min(work.right)
+            .saturating_sub(win_rect.left.max(work.left)))
+        .max(0) as i64;
+        let overlap_h = (win_rect
+            .bottom
+            .min(work.bottom)
+            .saturating_sub(win_rect.top.max(work.top)))
+        .max(0) as i64;
+        let work_area = (work.right.saturating_sub(work.left).max(1) as i64)
+            * (work.bottom.saturating_sub(work.top).max(1) as i64);
         overlap_w * overlap_h >= (work_area * 95) / 100
     }
 }

@@ -38,10 +38,11 @@ impl PlaybackParams {
     /// Clamps every numeric field and resets non-finite values (`NaN`/`inf`) to safe defaults.
     pub fn sanitized(self) -> Self {
         let clamp = |v: f32, lo: f32, hi: f32, def: f32| {
-            if v.is_finite() {
-                v.clamp(lo, hi)
+            let out = if v.is_finite() { v.clamp(lo, hi) } else { def };
+            if out == 0.0 {
+                0.0
             } else {
-                def
+                out
             }
         };
         Self {
@@ -69,6 +70,7 @@ pub enum IpcRequest {
         params: Option<PlaybackParams>,
     },
     SetMuted(bool),
+    ToggleMute,
     SetMasterVolume(f32),
     /// Legacy IPC shorthand alias of `UpdatePlaybackParams` (retained for external IPC clients).
     SetSharpness(f32),
@@ -87,6 +89,8 @@ pub struct EngineState {
     pub tier: HardwareTier,
     pub safe_mode: bool,
     pub active_wallpapers: Vec<String>,
+    #[serde(default)]
+    pub monitors: Vec<String>,
 }
 
 impl Default for EngineState {
@@ -99,6 +103,7 @@ impl Default for EngineState {
             tier: HardwareTier::Medium,
             safe_mode: false,
             active_wallpapers: Vec::new(),
+            monitors: Vec::new(),
         }
     }
 }
@@ -221,6 +226,7 @@ mod tests {
                 params: None,
             },
             IpcRequest::SetMuted(false),
+            IpcRequest::ToggleMute,
             IpcRequest::SetMasterVolume(0.75),
             IpcRequest::SetSharpness(0.4),
             IpcRequest::UpdatePlaybackParams(PlaybackParams {
@@ -249,6 +255,7 @@ mod tests {
             tier: HardwareTier::High,
             safe_mode: false,
             active_wallpapers: vec!["rain-window".to_string()],
+            monitors: vec![r"\\.\DISPLAY1".to_string()],
         });
         let mut buf = Vec::new();
         write_frame(&mut buf, &resp).unwrap();

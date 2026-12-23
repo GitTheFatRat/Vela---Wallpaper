@@ -22,16 +22,18 @@ fn init_tracing() {
 #[cfg(any(feature = "single-file-portable", test))]
 fn is_engine_cli_mode(args: &[String]) -> bool {
     args.iter().any(|arg| {
+        let s = arg.as_str();
         matches!(
-            arg.as_str(),
+            s,
             "--daemon"
                 | "--probe"
+                | "--wgpu"
                 | "--probe-desktop"
                 | "--probe-mf"
                 | "--poc-shader"
                 | "--help"
                 | "-h"
-        )
+        ) || (s.starts_with('-') && s != "--portable")
     })
 }
 
@@ -50,6 +52,20 @@ fn main() -> eframe::Result {
 
     init_tracing();
     vela_core::report_core_ready("vela-ui");
+
+    let _instance_lock = match state::try_acquire_ui_instance_lock(
+        &state::default_app_paths().base_dir.join("vela-ui.lock"),
+    ) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            tracing::info!("vela-ui instance already running; exiting duplicate launch");
+            return Ok(());
+        }
+        Err(err) => {
+            tracing::warn!(%err, "failed to acquire vela-ui instance lock; continuing");
+            None
+        }
+    };
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -78,10 +94,53 @@ mod tests {
         assert!(is_engine_cli_mode(&to_args(&["--daemon"])));
         assert!(is_engine_cli_mode(&to_args(&["--daemon", "--portable"])));
         assert!(is_engine_cli_mode(&to_args(&["--probe"])));
+        assert!(is_engine_cli_mode(&to_args(&["--wgpu"])));
         assert!(is_engine_cli_mode(&to_args(&["--probe-desktop"])));
         assert!(is_engine_cli_mode(&to_args(&["--probe-mf", "a.mp4"])));
         assert!(is_engine_cli_mode(&to_args(&["--poc-shader"])));
         assert!(is_engine_cli_mode(&to_args(&["--help"])));
         assert!(is_engine_cli_mode(&to_args(&["-h"])));
+    }
+
+    #[test]
+    fn sl_r20_single_file_cli_routing_precedes_ui_instance_lock() {
+        let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        for cli in [
+            &["--daemon"][..],
+            &["--daemon", "--portable"][..],
+            &["--probe"][..],
+            &["--probe", "--wgpu"][..],
+            &["--probe-desktop"][..],
+            &["--probe-mf", "clip.mp4"][..],
+            &["--poc-shader", "--seconds=2"][..],
+            &["--help"][..],
+            &["-h"][..],
+            &["--bench-secs=2"][..],
+            &["--seconds=5"][..],
+            &["--reattach-after=2"][..],
+            &["--speed=1.5"][..],
+            &["--cap-fps=60"][..],
+            &["--pause-secs=1"][..],
+            &["--bogus"][..],
+        ] {
+            assert!(
+                is_engine_cli_mode(&to_args(cli)),
+                "expected CLI routing before UI lock for {cli:?}"
+            );
+        }
+        assert!(!is_engine_cli_mode(&to_args(&[])));
+        assert!(!is_engine_cli_mode(&to_args(&["--portable"])));
+
+        let src = include_str!("main.rs");
+        let cli_pos = src
+            .find("if is_engine_cli_mode(&args)")
+            .expect("CLI branch must exist");
+        let lock_pos = src
+            .find("try_acquire_ui_instance_lock")
+            .expect("UI instance lock must exist");
+        assert!(
+            cli_pos < lock_pos,
+            "single-file CLI branch must execute before UiInstanceLock::try_acquire"
+        );
     }
 }

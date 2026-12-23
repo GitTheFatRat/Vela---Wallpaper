@@ -19,9 +19,12 @@ pub const RIFE_RELEASE_API: &str =
     "https://api.github.com/repos/nihui/rife-ncnn-vulkan/releases/latest";
 pub const HTTP_USER_AGENT: &str = "Vela";
 pub const MAX_ADDON_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_GITHUB_JSON_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_HTTP_REDIRECTS: usize = 5;
 pub const MAX_ZIP_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_ZIP_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_ZIP_COMPRESSION_RATIO: u64 = 100;
+pub const MAX_ZIP_ENTRIES: usize = 4096;
 const ZIP_RATIO_CHECK_MIN_BYTES: u64 = 1024 * 1024;
 
 static DOWNLOAD_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -40,20 +43,74 @@ pub fn build_http_config() -> HttpConfig {
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_recv_body(Some(Duration::from_secs(600)))
         .timeout_per_read(Some(Duration::from_secs(30)))
+        .max_redirects(0)
+        .http_status_as_error(false)
         .build()
 }
 
-fn validate_https_url(raw: &str) -> Result<String, VelaError> {
+fn extract_url_authority(https_url: &str) -> Option<&str> {
+    let rest = https_url.get(8..)?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (h, _) = after_bracket.split_once(']')?;
+        h
+    } else {
+        authority.split(':').next()?
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+/// Validates a strict `https://` URL without control chars, whitespace, empty host, or userinfo.
+pub fn validate_https_url(raw: &str) -> Result<String, VelaError> {
     let trimmed = raw.trim();
     let is_https = trimmed
         .get(..8)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
-    if !is_https || trimmed.len() <= 8 {
+    let bad_chars = trimmed
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7F || b == b'\\');
+    if !is_https || bad_chars || extract_url_authority(trimmed).is_none() {
         return Err(VelaError::InvalidPackageManifest {
-            reason: format!("download URL must be non-empty https:// URL, got '{trimmed}'"),
+            reason: format!(
+                "download URL must be a valid https:// URL without userinfo, got '{trimmed}'"
+            ),
         });
     }
     Ok(trimmed.to_string())
+}
+
+/// Validates a GitHub release `html_url` strictly against `https://` and `github.com` hostnames.
+pub fn validate_github_html_url(raw: &str) -> Result<String, VelaError> {
+    let clean = validate_https_url(raw)?;
+    let host = extract_url_authority(&clean)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if host != "github.com" && !host.ends_with(".github.com") {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!("release html_url host '{host}' is not github.com"),
+        });
+    }
+    Ok(clean)
+}
+
+/// Resolves a redirect `Location` against the current `https://` URL while rejecting downgrades.
+pub fn resolve_https_redirect(current_url: &str, location: &str) -> Result<String, VelaError> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: "redirect response missing Location target".to_string(),
+        });
+    }
+    if loc.starts_with('/') && !loc.starts_with("//") {
+        let base = validate_https_url(current_url)?;
+        let rest = &base[8..];
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return validate_https_url(&format!("https://{authority}{loc}"));
+    }
+    validate_https_url(loc)
 }
 
 /// Builds the shared HTTPS-capable `ureq::Agent` configured with `NativeTls`.
@@ -397,22 +454,83 @@ fn format_http_error(url: &str, err: ureq::Error) -> VelaError {
         ureq::Error::StatusCode(403) | ureq::Error::StatusCode(429) => {
             "GitHub API rate limit reached (403/429). Retry later or use Locate.".to_string()
         }
+        ureq::Error::StatusCode(404) => {
+            format!("GitHub repository or release not found (404): {url}")
+        }
+        ureq::Error::StatusCode(code @ (500 | 502 | 503 | 504)) => {
+            format!("remote server error ({code}) for {url}")
+        }
+        ureq::Error::StatusCode(204) => format!("unexpected empty response (204) for {url}"),
         other => format!("network error for {url}: {other}"),
     };
     VelaError::InvalidPackageManifest { reason }
 }
 
-fn fetch_text_github(agent: &Agent, url: &str) -> Result<String, VelaError> {
-    let mut resp = agent
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|err| format_http_error(url, err))?;
-    resp.body_mut()
-        .read_to_string()
+fn read_bounded_string(reader: impl Read, max_bytes: u64, url: &str) -> Result<String, VelaError> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
         .map_err(|err| VelaError::InvalidPackageManifest {
             reason: format!("failed reading response from {url}: {err}"),
-        })
+        })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(VelaError::PackageFileTooLarge {
+            path: PathBuf::from(url),
+            actual_bytes: buf.len() as u64,
+            limit_bytes: max_bytes,
+        });
+    }
+    String::from_utf8(buf).map_err(|err| VelaError::InvalidPackageManifest {
+        reason: format!("response from {url} is not valid UTF-8: {err}"),
+    })
+}
+
+fn execute_https_get(
+    agent: &Agent,
+    initial_url: &str,
+    accept_header: Option<&str>,
+) -> Result<ureq::http::Response<ureq::Body>, VelaError> {
+    let mut url = validate_https_url(initial_url)?;
+    for hop in 0..=MAX_HTTP_REDIRECTS {
+        let mut req = agent.get(&url);
+        if let Some(accept) = accept_header {
+            req = req.header("Accept", accept);
+        }
+        let resp = req.call().map_err(|err| format_http_error(&url, err))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_HTTP_REDIRECTS {
+                return Err(VelaError::InvalidPackageManifest {
+                    reason: format!("too many redirects (>{MAX_HTTP_REDIRECTS}) for {initial_url}"),
+                });
+            }
+            let location = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            url = resolve_https_redirect(&url, location)?;
+            continue;
+        }
+        if resp.get_uri().scheme_str() != Some("https") {
+            return Err(VelaError::InvalidPackageManifest {
+                reason: "redirect downgraded request away from https://".to_string(),
+            });
+        }
+        if status == 204 || !(200..300).contains(&status) {
+            return Err(format_http_error(&url, ureq::Error::StatusCode(status)));
+        }
+        return Ok(resp);
+    }
+    Err(VelaError::InvalidPackageManifest {
+        reason: format!("redirect loop exceeded limit for {initial_url}"),
+    })
+}
+
+fn fetch_text_github(agent: &Agent, url: &str) -> Result<String, VelaError> {
+    let mut resp = execute_https_get(agent, url, Some("application/vnd.github+json"))?;
+    read_bounded_string(resp.body_mut().as_reader(), MAX_GITHUB_JSON_BYTES, url)
 }
 
 /// Queries the official GitHub Releases API to resolve the latest Windows x64 asset + checksum.
@@ -440,6 +558,222 @@ pub fn resolve_release_live(spec: &AddonSpec) -> Result<ResolvedReleaseAsset, Ve
     }
 }
 
+/// Metadata returned by checking `<owner>/<repo>/releases/latest` on GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_tag: String,
+    pub latest_version: String,
+    pub html_url: String,
+    pub update_available: bool,
+}
+
+/// Strictly validates a GitHub repository slug in `owner/repo` form (no URL, scheme, or traversal).
+pub fn validate_github_repo_slug(raw: &str) -> Result<String, VelaError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: "repository slug is empty".to_string(),
+        });
+    }
+    if trimmed.contains("://") || trimmed.contains("..") || trimmed.contains('\\') {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!("invalid repository slug '{trimmed}'"),
+        });
+    }
+    let mut parts = trimmed.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!("repository must use owner/repo format: '{trimmed}'"),
+        });
+    };
+    let is_valid_seg = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.len() <= 100
+            && !s.starts_with(['.', '-'])
+            && !s.ends_with(['.', '-'])
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !is_valid_seg(owner) || !is_valid_seg(repo) || repo.to_ascii_lowercase().ends_with(".git") {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!("invalid characters in repository slug '{trimmed}'"),
+        });
+    }
+    Ok(format!("{owner}/{repo}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<String>,
+}
+
+fn parse_semver_num(raw: &str) -> Option<u64> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn is_valid_semver_meta(meta: &str) -> bool {
+    !meta.is_empty()
+        && meta.split('.').all(|seg| {
+            !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn parse_semver(raw: &str) -> Option<SemVer> {
+    let stripped = crate::config::strip_utf8_bom(raw.trim());
+    let no_prefix = stripped.trim_start_matches(['v', 'V']);
+    let (without_build, build) = match no_prefix.split_once('+') {
+        Some((main, b)) => (main, Some(b)),
+        None => (no_prefix, None),
+    };
+    if let Some(b) = build {
+        if !is_valid_semver_meta(b) {
+            return None;
+        }
+    }
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) if is_valid_semver_meta(pre) => (c, Some(pre.to_string())),
+        Some((_, _)) => return None,
+        None => (without_build, None),
+    };
+    let mut nums = core.split('.');
+    let major = parse_semver_num(nums.next()?)?;
+    let minor = match nums.next() {
+        Some(m) => parse_semver_num(m)?,
+        None => 0,
+    };
+    let patch = match nums.next() {
+        Some(p) => parse_semver_num(p)?,
+        None => 0,
+    };
+    if nums.next().is_some() {
+        return None;
+    }
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                if sa == sb {
+                    continue;
+                }
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn compare_semver(cur: &SemVer, cand: &SemVer) -> std::cmp::Ordering {
+    let core_ord = (cand.major, cand.minor, cand.patch).cmp(&(cur.major, cur.minor, cur.patch));
+    if core_ord != std::cmp::Ordering::Equal {
+        return core_ord;
+    }
+    match (&cur.prerelease, &cand.prerelease) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(a), Some(b)) => compare_prerelease(b, a),
+    }
+}
+
+/// Parses a version string such as `"v1.2.3"` or `"1.2-rc1"` into `(major, minor, patch)`.
+pub fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let v = parse_semver(raw)?;
+    Some((v.major, v.minor, v.patch))
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current` (SemVer 2.0 prerelease aware).
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_semver(current), parse_semver(candidate)) {
+        (Some(cur), Some(cand)) => compare_semver(&cur, &cand) == std::cmp::Ordering::Greater,
+        _ => false,
+    }
+}
+
+/// Parses a GitHub Releases API JSON payload and compares `tag_name` against `current_version`.
+pub fn parse_latest_release_update_json(
+    json_str: &str,
+    current_version: &str,
+) -> Result<UpdateCheckResult, VelaError> {
+    let root: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|source| VelaError::IpcJson { source })?;
+    let latest_tag = root
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| VelaError::InvalidPackageManifest {
+            reason: "GitHub release JSON missing tag_name".to_string(),
+        })?
+        .to_string();
+    if parse_semver(&latest_tag).is_none() {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!("invalid release version tag '{latest_tag}'"),
+        });
+    }
+    let is_prerelease = root
+        .get("prerelease")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || parse_semver(&latest_tag).is_some_and(|v| v.prerelease.is_some());
+    let html_url = match root.get("html_url").and_then(serde_json::Value::as_str) {
+        Some(url) if !url.trim().is_empty() => validate_github_html_url(url.trim())?,
+        _ => String::new(),
+    };
+    let latest_version = latest_tag.trim_start_matches(['v', 'V']).to_string();
+    let update_available = !is_prerelease && is_newer_version(current_version, &latest_tag);
+    Ok(UpdateCheckResult {
+        current_version: current_version.trim_start_matches(['v', 'V']).to_string(),
+        latest_tag,
+        latest_version,
+        html_url,
+        update_available,
+    })
+}
+
+/// Queries GitHub Releases API over HTTPS (`NativeTls`) for the configured `owner/repo` slug.
+pub fn check_github_updates_live(
+    repo_slug: &str,
+    current_version: &str,
+) -> Result<UpdateCheckResult, VelaError> {
+    let clean_slug = validate_github_repo_slug(repo_slug)?;
+    let url = format!("https://api.github.com/repos/{clean_slug}/releases/latest");
+    let agent = build_http_agent();
+    let json = fetch_text_github(&agent, &url)?;
+    parse_latest_release_update_json(&json, current_version)
+}
+
 /// Streams an `https://` URL to `<dest_path>.part`, verifies size bounds, and atomically commits.
 pub fn download_url_to_file_with_progress(
     url: &str,
@@ -448,17 +782,8 @@ pub fn download_url_to_file_with_progress(
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(f32),
 ) -> Result<u64, VelaError> {
-    let safe_url = validate_https_url(url)?;
     let agent = build_http_agent();
-    let mut resp = agent
-        .get(&safe_url)
-        .call()
-        .map_err(|err| format_http_error(&safe_url, err))?;
-    if resp.get_uri().scheme_str() != Some("https") {
-        return Err(VelaError::InvalidPackageManifest {
-            reason: "redirect downgraded download away from https://".to_string(),
-        });
-    }
+    let mut resp = execute_https_get(&agent, url, None)?;
     let content_length = resp
         .headers()
         .get("content-length")
@@ -539,13 +864,19 @@ fn stream_body_to_part(
             break;
         }
         written = written.saturating_add(n as u64);
-        if written > MAX_ADDON_DOWNLOAD_BYTES {
+        let exceeds_expected = required_size > 0 && written > required_size;
+        if written > MAX_ADDON_DOWNLOAD_BYTES || exceeds_expected {
             drop(file);
             let _ = fs::remove_file(part_path);
+            let limit_bytes = if exceeds_expected {
+                required_size
+            } else {
+                MAX_ADDON_DOWNLOAD_BYTES
+            };
             return Err(VelaError::PackageFileTooLarge {
                 path: part_path.to_path_buf(),
                 actual_bytes: written,
-                limit_bytes: MAX_ADDON_DOWNLOAD_BYTES,
+                limit_bytes,
             });
         }
         if let Err(source) = file.write_all(&buf[..n]) {
@@ -804,6 +1135,9 @@ pub fn parse_video_dimensions_from_stderr(stderr: &str) -> Option<(u32, u32)> {
 }
 
 /// Builds safe argv for extracting a single JPEG thumbnail with `ffmpeg` (no shell string).
+///
+/// Passes `-update 1` with the raw output path so `image2` writes literally even when
+/// directories or filenames contain `%` (FFmpeg 8.1 does not unescape `%%` in single-frame paths).
 pub fn build_thumbnail_ffmpeg_args(
     source: &Path,
     output: &Path,
@@ -811,7 +1145,6 @@ pub fn build_thumbnail_ffmpeg_args(
     max_width: u32,
 ) -> Vec<String> {
     let scale = format!("scale=min({}\\,iw):-2", max_width.max(64));
-    let safe_out = output.to_string_lossy().replace('%', "%%");
     vec![
         "-nostdin".to_string(),
         "-v".to_string(),
@@ -823,11 +1156,13 @@ pub fn build_thumbnail_ffmpeg_args(
         source.to_string_lossy().into_owned(),
         "-frames:v".to_string(),
         "1".to_string(),
+        "-update".to_string(),
+        "1".to_string(),
         "-vf".to_string(),
         scale,
         "-q:v".to_string(),
         "4".to_string(),
-        safe_out,
+        output.to_string_lossy().into_owned(),
     ]
 }
 
@@ -844,6 +1179,63 @@ pub fn build_ffprobe_fps_args(source: &Path) -> Vec<String> {
         "default=noprint_wrappers=1:nokey=1".to_string(),
         source.to_string_lossy().into_owned(),
     ]
+}
+
+/// Builds safe argv for probing video dimensions and frame rate with `ffprobe`.
+pub fn build_ffprobe_video_meta_args(source: &Path) -> Vec<String> {
+    vec![
+        "-v".to_string(),
+        "error".to_string(),
+        "-select_streams".to_string(),
+        "v:0".to_string(),
+        "-show_entries".to_string(),
+        "stream=width,height,r_frame_rate,avg_frame_rate".to_string(),
+        "-of".to_string(),
+        "default=noprint_wrappers=1:nokey=0".to_string(),
+        source.to_string_lossy().into_owned(),
+    ]
+}
+
+/// Parses `key=value` output from `build_ffprobe_video_meta_args` into `(width, height, fps)`.
+pub fn parse_ffprobe_video_meta(stdout: &str) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let mut width = None;
+    let mut height = None;
+    let mut r_fps = None;
+    let mut avg_fps = None;
+    for line in stdout.lines() {
+        let Some((k, v)) = line.trim().split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "width" => {
+                width = v
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| n > 0 && n <= 16384);
+            }
+            "height" => {
+                height = v
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| n > 0 && n <= 16384);
+            }
+            "r_frame_rate" if r_fps.is_none() => {
+                r_fps = parse_fps_rational(v);
+            }
+            "avg_frame_rate" if avg_fps.is_none() => {
+                avg_fps = parse_fps_rational(v);
+            }
+            _ => {}
+        }
+    }
+    let dims_ok = matches!((width, height), (Some(w), Some(h)) if w > 0 && h > 0);
+    if !dims_ok {
+        width = None;
+        height = None;
+    }
+    (width, height, r_fps.or(avg_fps))
 }
 
 /// Returns the local installed path inside `addons_dir` if present.
@@ -962,19 +1354,20 @@ fn copy_zip_entry_bounded<R: Read>(
     Ok(written)
 }
 
-fn extract_one_zip_entry<R: Read>(
-    entry: &mut zip::read::ZipFile<'_, R>,
-    idx: usize,
+fn resolve_safe_zip_target(
+    raw_name: &str,
+    is_symlink: bool,
+    unix_mode: Option<u32>,
     root: &Path,
     strip_root: bool,
-    remaining_total: u64,
-) -> Result<Option<(PathBuf, u64)>, VelaError> {
-    let raw_name = entry
-        .name()
-        .map_err(|err| VelaError::InvalidPackageManifest {
-            reason: format!("invalid zip entry name #{idx}: {err}"),
-        })?
-        .into_owned();
+) -> Result<Option<(PathBuf, PathBuf)>, VelaError> {
+    let is_unix_symlink = unix_mode.is_some_and(|mode| (mode & 0o170_000) == 0o120_000);
+    if is_symlink || is_unix_symlink {
+        return Err(VelaError::InvalidAssetPath {
+            path: raw_name.to_string(),
+            reason: "symbolic links are not allowed inside archives".to_string(),
+        });
+    }
 
     // Always validate the original entry name BEFORE stripping root to block zip-slip.
     let clean_orig = raw_name.trim_end_matches(['/', '\\']);
@@ -993,19 +1386,68 @@ fn extract_one_zip_entry<R: Read>(
     }
 
     let rel = validate_relative_asset_path(&effective)?;
-    let out_path = root.join(rel);
+    let out_path = root.join(&rel);
     if !out_path.starts_with(root) {
         return Err(VelaError::InvalidAssetPath {
-            path: raw_name,
+            path: raw_name.to_string(),
             reason: "resolved zip path escapes destination root".to_string(),
         });
     }
+    Ok(Some((rel, out_path)))
+}
+
+fn extract_one_zip_entry<R: Read>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    idx: usize,
+    root: &Path,
+    strip_root: bool,
+    remaining_total: u64,
+    seen_paths: &mut std::collections::HashSet<String>,
+) -> Result<Option<(PathBuf, u64)>, VelaError> {
+    let raw_name = entry
+        .name()
+        .map_err(|err| VelaError::InvalidPackageManifest {
+            reason: format!("invalid zip entry name #{idx}: {err}"),
+        })?
+        .into_owned();
+
+    let Some((rel, out_path)) = resolve_safe_zip_target(
+        &raw_name,
+        entry.is_symlink(),
+        entry.unix_mode(),
+        root,
+        strip_root,
+    )?
+    else {
+        return Ok(None);
+    };
     if entry.is_dir() {
         fs::create_dir_all(&out_path).map_err(|source| VelaError::Io {
             path: out_path,
             source,
         })?;
         return Ok(None);
+    }
+
+    let norm_key = rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if !seen_paths.insert(norm_key) {
+        return Err(VelaError::InvalidAssetPath {
+            path: raw_name,
+            reason: "duplicate zip entry path would overwrite earlier file".to_string(),
+        });
+    }
+
+    let entry_limit = MAX_ZIP_ENTRY_BYTES.min(remaining_total);
+    if entry.size() > entry_limit {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!(
+                "zip entry '{raw_name}' declared size {} exceeds safety limit {entry_limit}",
+                entry.size()
+            ),
+        });
     }
 
     if let Some(parent) = out_path.parent() {
@@ -1016,7 +1458,6 @@ fn extract_one_zip_entry<R: Read>(
     }
 
     let tmp = out_path.with_extension("tmp");
-    let entry_limit = MAX_ZIP_ENTRY_BYTES.min(remaining_total);
     let written = copy_zip_entry_bounded(entry, &tmp, entry_limit)?;
     fs::rename(&tmp, &out_path).map_err(|source| {
         let _ = fs::remove_file(&tmp);
@@ -1048,7 +1489,16 @@ fn extract_archive_safely_strip_root<R: Read + Seek>(
         })?;
 
     let mut extracted = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
     let mut total_written = 0u64;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!(
+                "zip archive contains {} entries (limit {MAX_ZIP_ENTRIES})",
+                archive.len()
+            ),
+        });
+    }
     for idx in 0..archive.len() {
         let mut entry = archive
             .by_index(idx)
@@ -1056,7 +1506,14 @@ fn extract_archive_safely_strip_root<R: Read + Seek>(
                 reason: format!("failed reading zip entry #{idx}: {err}"),
             })?;
         let remaining = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_written);
-        match extract_one_zip_entry(&mut entry, idx, &root, strip_root, remaining) {
+        match extract_one_zip_entry(
+            &mut entry,
+            idx,
+            &root,
+            strip_root,
+            remaining,
+            &mut seen_paths,
+        ) {
             Ok(Some((out_path, written))) => {
                 total_written = total_written.saturating_add(written);
                 extracted.push(out_path);
@@ -1331,6 +1788,300 @@ mod tests {
             AddonStatus::InstalledLocal { .. }
         ));
         assert_eq!(resolve_ffmpeg_exe_for_mode(&dir, true), Some(local_exe));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_github_repo_slug_and_parses_update_release_json() {
+        assert_eq!(
+            validate_github_repo_slug("  GitTheFatRat/Vela---Wallpaper  ").unwrap(),
+            "GitTheFatRat/Vela---Wallpaper"
+        );
+        for bad in [
+            "",
+            "owner",
+            "https://github.com/owner/repo",
+            "owner/repo/extra",
+            "owner/repo/",
+            "../repo",
+            "-owner/repo",
+            "owner/repo.",
+            "owner/repo.git",
+            "owner/repo with space",
+        ] {
+            assert!(
+                validate_github_repo_slug(bad).is_err(),
+                "expected err for {bad}"
+            );
+        }
+
+        assert_eq!(parse_semver_tuple("v1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_semver_tuple("1.1"), Some((1, 1, 0)));
+        assert!(is_newer_version("1.0.0", "v1.1.0"));
+        assert!(!is_newer_version("1.1.0", "v1.1.0"));
+        assert!(!is_newer_version("1.2.0", "v1.1.9"));
+        assert!(is_newer_version("1.2.0-alpha", "1.2.0"));
+        assert!(!is_newer_version("1.2.0", "1.2.0-alpha"));
+        assert!(is_newer_version("1.2.0-alpha.1", "1.2.0-alpha.2"));
+        assert!(is_newer_version("1.2.0-alpha", "1.2.0-beta"));
+
+        let err_404 = format_http_error(
+            "https://api.github.com/repos/a/b/releases/latest",
+            ureq::Error::StatusCode(404),
+        );
+        assert!(err_404.to_string().contains("404"));
+
+        let json = r#"{
+            "tag_name": "v1.1.0",
+            "html_url": "https://github.com/example/vela/releases/tag/v1.1.0"
+        }"#;
+        let newer = parse_latest_release_update_json(json, "1.0.0").unwrap();
+        assert!(newer.update_available);
+        assert_eq!(newer.latest_tag, "v1.1.0");
+        assert_eq!(newer.latest_version, "1.1.0");
+
+        let pre_json = r#"{
+            "tag_name": "v2.0.0-alpha",
+            "html_url": "https://github.com/example/vela/releases/tag/v2.0.0-alpha"
+        }"#;
+        let pre = parse_latest_release_update_json(pre_json, "1.0.0").unwrap();
+        assert!(!pre.update_available);
+
+        let bad_tag = r#"{"tag_name": "not-a-semver"}"#;
+        assert!(parse_latest_release_update_json(bad_tag, "1.0.0").is_err());
+
+        let same = parse_latest_release_update_json(json, "1.1.0").unwrap();
+        assert!(!same.update_available);
+
+        let insecure = r#"{
+            "tag_name": "v2.0.0",
+            "html_url": "http://example.com/releases/v2.0.0"
+        }"#;
+        assert!(parse_latest_release_update_json(insecure, "1.0.0").is_err());
+    }
+
+    #[test]
+    fn v11_r5_http_rate_limit_timeout_and_corrupt_release_json() {
+        let e403 = format_http_error("https://api.github.com/x", ureq::Error::StatusCode(403));
+        assert!(e403.to_string().contains("403/429"));
+        let e429 = format_http_error("https://api.github.com/x", ureq::Error::StatusCode(429));
+        assert!(e429.to_string().contains("403/429"));
+        let e404 = format_http_error("https://api.github.com/x", ureq::Error::StatusCode(404));
+        assert!(e404.to_string().contains("404"));
+        let eto = format_http_error(
+            "https://api.github.com/x",
+            ureq::Error::Timeout(ureq::Timeout::Global),
+        );
+        assert!(eto.to_string().contains("network error"));
+
+        assert!(parse_latest_release_update_json("", "1.0.0").is_err());
+        assert!(parse_latest_release_update_json("{bad json", "1.0.0").is_err());
+        assert!(parse_latest_release_update_json(r#"{"name":"no tag"}"#, "1.0.0").is_err());
+        assert!(parse_latest_release_update_json(r#"{"tag_name":"   "}"#, "1.0.0").is_err());
+    }
+
+    #[test]
+    fn sl_r18_http_redirect_semver_and_zip_adversarial() {
+        // 1. Strict HTTPS URL, github.com html_url, redirect downgrade, and config checks.
+        let cfg = build_http_config();
+        assert_eq!(cfg.max_redirects(), 0);
+        assert!(!cfg.http_status_as_error());
+        for bad_url in [
+            "",
+            "http://github.com/a/b",
+            "file:///C:/Windows/win.ini",
+            "ftp://example.com/a.zip",
+            "javascript:alert(1)",
+            "data:text/plain,hi",
+            "ms-settings:windowsupdate",
+            "https://user:pass@github.com/a/b",
+            "https://",
+            "https:///path",
+            "https://?x=1",
+            "https://github.com/a b",
+            "https://github.com/a\\b",
+        ] {
+            assert!(
+                validate_https_url(bad_url).is_err(),
+                "expected err for {bad_url:?}"
+            );
+        }
+        assert!(validate_github_html_url("https://github.com/o/r/releases/tag/v1").is_ok());
+        assert!(validate_github_html_url("https://api.github.com/repos/o/r").is_ok());
+        for bad_html in [
+            "https://evil.example/releases/v1",
+            "https://notgithub.com/o/r",
+            "http://github.com/o/r",
+            "https://user:pass@github.com/o/r",
+        ] {
+            assert!(
+                validate_github_html_url(bad_html).is_err(),
+                "bad html {bad_html}"
+            );
+        }
+        assert_eq!(
+            resolve_https_redirect("https://github.com/a/b", "/c/d").unwrap(),
+            "https://github.com/c/d"
+        );
+        for bad_loc in [
+            "",
+            "http://github.com/downgrade",
+            "//evil.example/proto-rel",
+            "file:///C:/evil",
+            "https://u:p@github.com/x",
+        ] {
+            assert!(
+                resolve_https_redirect("https://github.com/a", bad_loc).is_err(),
+                "bad redirect {bad_loc:?}"
+            );
+        }
+
+        // 2. HTTP status codes, bounded string reader, truncated/oversized stream_body_to_part.
+        for code in [204, 403, 429, 404, 500, 502, 503] {
+            let msg = format_http_error("https://api.github.com/t", ureq::Error::StatusCode(code))
+                .to_string();
+            assert!(msg.contains(&code.to_string()), "missing {code} in {msg}");
+        }
+        let oversized_json = "x".repeat(128);
+        assert!(matches!(
+            read_bounded_string(Cursor::new(oversized_json.as_bytes()), 64, "https://x"),
+            Err(VelaError::PackageFileTooLarge { .. })
+        ));
+        let dir = temp_dir("sl_r18");
+        let part = dir.join("dl.part");
+        let dest = dir.join("dl.bin");
+        let cancel = AtomicBool::new(false);
+        // Oversized chunked/lying body aborted immediately and .part removed.
+        let res_over = stream_body_to_part(
+            Cursor::new(vec![b'a'; 200]),
+            &part,
+            100,
+            &cancel,
+            &mut |_| {},
+        );
+        assert!(matches!(
+            res_over,
+            Err(VelaError::PackageFileTooLarge { .. })
+        ));
+        assert!(!part.exists());
+        // Truncated body rejected and .part deleted.
+        let written = stream_body_to_part(
+            Cursor::new(vec![b'b'; 50]),
+            &part,
+            100,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(commit_downloaded_part(&part, &dest, written, 100).is_err());
+        assert!(!part.exists() && !dest.exists());
+        // Loopback 127.0.0.1 HTTP server rejected cleanly by execute_https_get.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        let agent = build_http_agent();
+        assert!(execute_https_get(&agent, &format!("http://127.0.0.1:{port}/x"), None).is_err());
+        drop(srv);
+
+        // 3. SemVer & repo slug edge cases.
+        assert_eq!(
+            parse_semver_tuple("\u{FEFF}v1.2.3+build.5"),
+            Some((1, 2, 3))
+        );
+        assert_eq!(
+            parse_semver_tuple(&format!("{}.0.0", u64::MAX)),
+            Some((u64::MAX, 0, 0))
+        );
+        for bad_ver in [
+            "",
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "1.2.3+",
+            "1.2.3-",
+            "999999999999999999999.0.0",
+            "1.2.3.4",
+        ] {
+            assert_eq!(
+                parse_semver_tuple(bad_ver),
+                None,
+                "expected None for {bad_ver:?}"
+            );
+        }
+        for bad_slug in [
+            "../a",
+            "a/b?x=1",
+            "a/b#c",
+            "a/b c",
+            "https://github.com/a/b",
+            "a/b\u{200B}",
+        ] {
+            assert!(
+                validate_github_repo_slug(bad_slug).is_err(),
+                "bad slug {bad_slug:?}"
+            );
+        }
+
+        // 4. Zip security: symlink, duplicate overwrite (case-insensitive), ADS, reserved names, corrupt/empty.
+        assert!(extract_zip_safely_strip_root(&[], &dir.join("empty"), false).is_err());
+        assert!(
+            extract_zip_safely_strip_root(b"PK\x03\x04corrupt", &dir.join("bad"), false).is_err()
+        );
+
+        let mut sym_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut sym_buf);
+            zw.add_symlink("link", "/etc/passwd", SimpleFileOptions::default())
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(
+            extract_zip_safely_strip_root(&sym_buf.into_inner(), &dir.join("sym"), false).is_err()
+        );
+
+        let mut dup_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut dup_buf);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("bin/tool.exe", opts).unwrap();
+            zw.write_all(b"first").unwrap();
+            zw.start_file("bin/TOOL.EXE", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(
+            extract_zip_safely_strip_root(&dup_buf.into_inner(), &dir.join("dup"), false).is_err()
+        );
+
+        for bad_name in [
+            "a\\..\\b.txt",
+            "/abs/evil.exe",
+            "C:\\evil.exe",
+            "file:stream",
+            "CON",
+            "NUL.txt",
+            "COM1.exe",
+            "LPT1.bin",
+            "trailing ",
+            "trailing.",
+        ] {
+            let mut zbuf = Cursor::new(Vec::new());
+            {
+                let mut zw = ZipWriter::new(&mut zbuf);
+                zw.start_file(bad_name, SimpleFileOptions::default())
+                    .unwrap();
+                zw.write_all(b"x").unwrap();
+                zw.finish().unwrap();
+            }
+            assert!(
+                extract_zip_safely_strip_root(&zbuf.into_inner(), &dir.join("bad_entry"), false)
+                    .is_err(),
+                "expected zip entry rejected: {bad_name:?}"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

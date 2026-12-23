@@ -211,10 +211,10 @@ pub fn compute_fit_uv_transform(
     surface_h: u32,
     fit_mode: FitMode,
 ) -> [f32; 4] {
-    let mw = media_w.max(1) as f32;
-    let mh = media_h.max(1) as f32;
-    let sw = surface_w.max(1) as f32;
-    let sh = surface_h.max(1) as f32;
+    let mw = media_w.clamp(1, 16_384) as f32;
+    let mh = media_h.clamp(1, 16_384) as f32;
+    let sw = surface_w.clamp(1, 16_384) as f32;
+    let sh = surface_h.clamp(1, 16_384) as f32;
 
     let (scale_x, scale_y) = match fit_mode {
         FitMode::Stretch => (1.0, 1.0),
@@ -239,9 +239,16 @@ pub fn compute_fit_uv_transform(
         FitMode::Center => (sw / mw, sh / mh),
     };
 
-    let offset_x = (1.0 - scale_x) * 0.5;
-    let offset_y = (1.0 - scale_y) * 0.5;
-    [scale_x, scale_y, offset_x, offset_y]
+    let clean = |v: f32| {
+        if !v.is_finite() || v == 0.0 {
+            0.0
+        } else {
+            v
+        }
+    };
+    let offset_x = clean((1.0 - scale_x) * 0.5);
+    let offset_y = clean((1.0 - scale_y) * 0.5);
+    [clean(scale_x), clean(scale_y), offset_x, offset_y]
 }
 
 /// Uploads an RGBA `ImageFrame` into a `wgpu::Texture` and returns `(texture, view)`.
@@ -498,5 +505,47 @@ mod tests {
         let i0 = sched.current_index();
         let i1 = sched.advance(anim.delays()[0]);
         assert_ne!(i0, i1, "animated WebP scheduler must advance past frame 0");
+    }
+
+    #[test]
+    fn sl_r17_fit_mode_extreme_aspects_and_zero_max_bounds() {
+        let dims = [
+            (1000, 10, 10, 1000),
+            (10, 1000, 1000, 10),
+            (1, 1, 3440, 1440),
+            (0, 0, 0, 0),
+            (u32::MAX, u32::MAX, 1, u32::MAX),
+            (1920, 1080, 1080, 1920),
+        ];
+        for (mw, mh, sw, sh) in dims {
+            for mode in [
+                FitMode::Fill,
+                FitMode::Fit,
+                FitMode::Stretch,
+                FitMode::Center,
+            ] {
+                let uv = compute_fit_uv_transform(mw, mh, sw, sh, mode);
+                for (idx, v) in uv.iter().enumerate() {
+                    assert!(
+                        v.is_finite(),
+                        "non-finite UV[{idx}] for ({mw}x{mh}->{sw}x{sh},{mode:?}): {uv:?}"
+                    );
+                    if *v == 0.0 {
+                        assert_eq!(
+                            v.to_bits(),
+                            0,
+                            "negative zero UV[{idx}] for ({mw}x{mh}->{sw}x{sh},{mode:?})"
+                        );
+                    }
+                }
+            }
+        }
+        // Changing target resolution recomputes UV accurately (landscape -> portrait -> ultrawide).
+        let uv_land = compute_fit_uv_transform(1920, 1080, 1920, 1080, FitMode::Fill);
+        let uv_port = compute_fit_uv_transform(1920, 1080, 1080, 1920, FitMode::Fill);
+        let uv_uw = compute_fit_uv_transform(1920, 1080, 3440, 1440, FitMode::Fill);
+        assert_eq!(uv_land, [1.0, 1.0, 0.0, 0.0]);
+        assert!(uv_port[0] < 0.4 && uv_port[1] == 1.0);
+        assert!(uv_uw[0] == 1.0 && uv_uw[1] < 0.8);
     }
 }

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,12 @@ pub struct LibraryEntry {
     #[serde(default = "default_fps")]
     pub default_fps: u32,
     #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub file_size_bytes: Option<u64>,
+    #[serde(default)]
     pub missing: bool,
 }
 
@@ -67,10 +73,11 @@ pub struct LibraryIndex {
 
 fn sanitize_entry_fields(entry: &mut LibraryEntry) {
     let clamp = |v: f32, lo: f32, hi: f32, def: f32| {
-        if v.is_finite() {
-            v.clamp(lo, hi)
+        let out = if v.is_finite() { v.clamp(lo, hi) } else { def };
+        if out == 0.0 {
+            0.0
         } else {
-            def
+            out
         }
     };
     entry.volume = clamp(entry.volume, 0.0, 1.0, 0.0);
@@ -79,6 +86,16 @@ fn sanitize_entry_fields(entry: &mut LibraryEntry) {
     entry.contrast = clamp(entry.contrast, 0.5, 1.5, 1.0);
     entry.saturation = clamp(entry.saturation, 0.0, 2.0, 1.0);
     entry.sharpness = clamp(entry.sharpness, 0.0, 1.0, 0.0);
+    if entry.default_fps == 0 {
+        entry.default_fps = default_fps();
+    }
+    if entry.width == Some(0) || entry.height == Some(0) {
+        entry.width = None;
+        entry.height = None;
+    }
+    if entry.file_size_bytes == Some(0) {
+        entry.file_size_bytes = None;
+    }
 
     let mut seen_tags = std::collections::HashSet::new();
     let mut clean_tags = Vec::with_capacity(entry.tags.len());
@@ -134,11 +151,8 @@ pub fn validate_media_file_header(path: &Path, kind: PackageKind) -> Result<(), 
             slice.len() >= 12 && slice.starts_with(b"RIFF") && &slice[8..12] == b"WEBP"
         }
         (PackageKind::Shader, "wgsl") => {
-            let text = fs::read_to_string(path).unwrap_or_default();
-            text.contains("@vertex")
-                || text.contains("@fragment")
-                || text.contains("@compute")
-                || text.contains("fn ")
+            crate::package::read_and_validate_wgsl_file(path)?;
+            true
         }
         _ => false,
     };
@@ -166,8 +180,8 @@ impl LibraryIndex {
                 });
             }
         };
-        let mut index: Self =
-            serde_json::from_str(&raw).map_err(|source| VelaError::IpcJson { source })?;
+        let mut index: Self = serde_json::from_str(crate::config::strip_utf8_bom(&raw))
+            .map_err(|source| VelaError::IpcJson { source })?;
         for entry in &mut index.entries {
             sanitize_entry_fields(entry);
         }
@@ -176,34 +190,13 @@ impl LibraryIndex {
 
     /// Atomically saves the library index via a sibling temp file, `sync_all`, and `rename`.
     pub fn save(&self, path: &Path) -> Result<(), VelaError> {
-        let bytes =
-            serde_json::to_vec_pretty(self).map_err(|source| VelaError::IpcJson { source })?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|source| VelaError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
-            }
+        let mut sanitized = self.clone();
+        for entry in &mut sanitized.entries {
+            sanitize_entry_fields(entry);
         }
-        let tmp = path.with_extension("json.tmp");
-        let write_res = (|| -> std::io::Result<()> {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(source) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(VelaError::Io { path: tmp, source });
-        }
-        fs::rename(&tmp, path).map_err(|source| {
-            let _ = fs::remove_file(&tmp);
-            VelaError::Io {
-                path: path.to_path_buf(),
-                source,
-            }
-        })
+        let bytes = serde_json::to_vec_pretty(&sanitized)
+            .map_err(|source| VelaError::IpcJson { source })?;
+        crate::config::atomic_write_bytes(path, &bytes)
     }
 
     /// Inserts or replaces an entry sharing the same `id`.
@@ -239,12 +232,26 @@ impl LibraryIndex {
             None => None,
         };
 
+        let source_path = dir.join(entry_rel);
+        let canon = fs::canonicalize(&source_path).unwrap_or_else(|_| source_path.clone());
+        if let Some(existing) = self.entries.iter().find(|e| {
+            fs::canonicalize(&e.source_path).unwrap_or_else(|_| e.source_path.clone()) == canon
+        }) {
+            return Ok(existing.clone());
+        }
+        let existing_ids: Vec<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
+        let id = if existing_ids.contains(&manifest.id.as_str()) {
+            generate_unique_slug(&manifest.id, &existing_ids)
+        } else {
+            manifest.id
+        };
+        let file_size_bytes = probe_file_size_bytes(&source_path);
         let entry = LibraryEntry {
-            id: manifest.id,
+            id,
             title: manifest.title,
             author: manifest.author,
             kind: manifest.kind,
-            source_path: dir.join(entry_rel),
+            source_path,
             package_dir: Some(dir.to_path_buf()),
             preview_path,
             tags: manifest.tags,
@@ -257,6 +264,9 @@ impl LibraryIndex {
             sharpness: manifest.default_sharpness,
             fit_mode: manifest.default_fit,
             default_fps: manifest.default_fps,
+            width: None,
+            height: None,
+            file_size_bytes,
             missing: false,
         };
         self.upsert(entry.clone());
@@ -293,6 +303,7 @@ impl LibraryIndex {
         let existing_ids: Vec<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
         let id = generate_unique_slug(&stem, &existing_ids);
 
+        let file_size_bytes = probe_file_size_bytes(source_path);
         let entry = LibraryEntry {
             id,
             title: stem,
@@ -309,8 +320,11 @@ impl LibraryIndex {
             contrast: 1.0,
             saturation: 1.0,
             sharpness: 0.0,
-            fit_mode: FitMode::Fill,
+            fit_mode: crate::config::FitMode::Fill,
             default_fps: 60,
+            width: None,
+            height: None,
+            file_size_bytes,
             missing: false,
         };
         self.upsert(entry.clone());
@@ -337,6 +351,9 @@ impl LibraryIndex {
         entry.source_path = new_path.to_path_buf();
         entry.kind = kind;
         entry.preview_path = None;
+        entry.width = None;
+        entry.height = None;
+        entry.file_size_bytes = probe_file_size_bytes(new_path);
         entry.missing = false;
         Ok(())
     }
@@ -388,6 +405,64 @@ impl LibraryIndex {
         }
         missing_count
     }
+
+    /// Populates `file_size_bytes` via lightweight metadata reads for legacy entries missing it.
+    pub fn backfill_missing_file_sizes(&mut self) -> usize {
+        let mut updated = 0;
+        for entry in &mut self.entries {
+            if !entry.missing && entry.file_size_bytes.is_none() {
+                if let Some(bytes) = probe_file_size_bytes(&entry.source_path) {
+                    entry.file_size_bytes = Some(bytes);
+                    updated += 1;
+                }
+            }
+        }
+        updated
+    }
+}
+
+fn probe_file_size_bytes(path: &Path) -> Option<u64> {
+    fs::metadata(path).ok().map(|m| m.len()).filter(|&n| n > 0)
+}
+
+/// Formats a non-zero byte count using compact binary units (`B`, `KB`, `MB`, `GB`).
+pub fn format_file_size(bytes: u64) -> Option<String> {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes == 0 {
+        return None;
+    }
+    let b = bytes as f64;
+    if b >= GIB {
+        Some(format!("{:.1} GB", b / GIB))
+    } else if b >= MIB {
+        Some(format!("{:.1} MB", b / MIB))
+    } else if b >= KIB {
+        Some(format!("{:.0} KB", b / KIB))
+    } else {
+        Some(format!("{bytes} B"))
+    }
+}
+
+/// Builds the compact metadata line shown below a Library card title (omits missing/`0x0` fields).
+pub fn format_entry_meta_line(entry: &LibraryEntry, kind_label: &str) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if !kind_label.trim().is_empty() {
+        parts.push(kind_label.trim().to_string());
+    }
+    if let (Some(w), Some(h)) = (entry.width, entry.height) {
+        if w > 0 && h > 0 {
+            parts.push(format!("{w}x{h}"));
+        }
+    }
+    if entry.kind == PackageKind::Video && entry.default_fps > 0 {
+        parts.push(format!("{}fps", entry.default_fps));
+    }
+    if let Some(size_label) = entry.file_size_bytes.and_then(format_file_size) {
+        parts.push(size_label);
+    }
+    parts.join(" · ")
 }
 
 /// Detects `PackageKind` from a media file extension.
@@ -432,8 +507,47 @@ fn generate_unique_slug(stem: &str, existing: &[&str]) -> String {
     }
 }
 
+fn paths_refer_to_same_file(src: &Path, dst: &Path) -> bool {
+    let Ok(cs) = fs::canonicalize(src) else {
+        return false;
+    };
+    let Ok(cd) = fs::canonicalize(dst) else {
+        return false;
+    };
+    cs == cd
+}
+
+fn plan_preview_copy(
+    entry: &LibraryEntry,
+    dest_dir: &Path,
+) -> Result<Option<(PathBuf, PathBuf, String)>, VelaError> {
+    let Some(ref preview_src) = entry.preview_path else {
+        return Ok(None);
+    };
+    if !preview_src.is_file() {
+        return Ok(None);
+    }
+    let preview_name = preview_src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "preview.png".to_string());
+    let rel = validate_relative_asset_path(&preview_name)?;
+    let dest_prev = dest_dir.join(&rel);
+    if paths_refer_to_same_file(preview_src, &dest_prev) {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: "cannot export preview onto its own source file".to_string(),
+        });
+    }
+    Ok(Some((preview_src.clone(), dest_prev, preview_name)))
+}
+
 /// Exports an entry as a validated `.vela` directory containing `manifest.toml` and its assets.
 pub fn export_package_dir(entry: &LibraryEntry, dest_dir: &Path) -> Result<PathBuf, VelaError> {
+    if !entry.source_path.is_file() {
+        return Err(VelaError::InvalidPackageAsset {
+            path: entry.source_path.clone(),
+        });
+    }
     let entry_file_name = entry
         .source_path
         .file_name()
@@ -442,62 +556,58 @@ pub fn export_package_dir(entry: &LibraryEntry, dest_dir: &Path) -> Result<PathB
             reason: "source_path has no file name".to_string(),
         })?;
     let entry_rel = validate_relative_asset_path(&entry_file_name)?;
+    let dest_entry = dest_dir.join(&entry_rel);
+    if paths_refer_to_same_file(&entry.source_path, &dest_entry) {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: "cannot export package onto its own source file".to_string(),
+        });
+    }
+    let preview_copy_plan = plan_preview_copy(entry, dest_dir)?;
 
     fs::create_dir_all(dest_dir).map_err(|source| VelaError::Io {
         path: dest_dir.to_path_buf(),
         source,
     })?;
-    let dest_entry = dest_dir.join(&entry_rel);
     fs::copy(&entry.source_path, &dest_entry).map_err(|source| VelaError::Io {
         path: entry.source_path.clone(),
         source,
     })?;
 
-    let preview_rel_str = if let Some(ref preview_src) = entry.preview_path {
-        if preview_src.is_file() {
-            let preview_name = preview_src
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "preview.png".to_string());
-            let rel = validate_relative_asset_path(&preview_name)?;
-            fs::copy(preview_src, dest_dir.join(&rel)).map_err(|source| VelaError::Io {
-                path: preview_src.clone(),
-                source,
-            })?;
-            Some(preview_name)
-        } else {
-            None
-        }
+    let preview_rel_str = if let Some((preview_src, dest_prev, preview_name)) = preview_copy_plan {
+        fs::copy(&preview_src, &dest_prev).map_err(|source| VelaError::Io {
+            path: preview_src,
+            source,
+        })?;
+        Some(preview_name)
     } else {
         None
     };
 
+    let mut clean_entry = entry.clone();
+    sanitize_entry_fields(&mut clean_entry);
     let manifest = PackageManifest {
-        id: entry.id.clone(),
-        title: entry.title.clone(),
-        author: entry.author.clone(),
-        kind: entry.kind,
+        id: clean_entry.id,
+        title: clean_entry.title,
+        author: clean_entry.author,
+        kind: clean_entry.kind,
         entry: entry_file_name,
         preview: preview_rel_str,
-        default_fps: entry.default_fps,
-        default_fit: entry.fit_mode,
-        default_volume: entry.volume.clamp(0.0, 1.0),
-        tags: entry.tags.clone(),
-        favorite: entry.favorite,
-        default_speed: entry.speed,
-        default_brightness: entry.brightness,
-        default_contrast: entry.contrast,
-        default_saturation: entry.saturation,
-        default_sharpness: entry.sharpness,
+        default_fps: clean_entry.default_fps,
+        default_fit: clean_entry.fit_mode,
+        default_volume: clean_entry.volume,
+        tags: clean_entry.tags,
+        favorite: clean_entry.favorite,
+        default_speed: clean_entry.speed,
+        default_brightness: clean_entry.brightness,
+        default_contrast: clean_entry.contrast,
+        default_saturation: clean_entry.saturation,
+        default_sharpness: clean_entry.sharpness,
         version: "1.0.0".to_string(),
     };
     let manifest_toml = toml::to_string_pretty(&manifest)
         .map_err(|source| VelaError::ConfigSerialize { source })?;
     let manifest_path = dest_dir.join(MANIFEST_FILE_NAME);
-    fs::write(&manifest_path, manifest_toml).map_err(|source| VelaError::Io {
-        path: manifest_path,
-        source,
-    })?;
+    crate::config::atomic_write_bytes(&manifest_path, manifest_toml.as_bytes())?;
 
     let _ = validate_package_dir(dest_dir)?;
     Ok(dest_dir.to_path_buf())
@@ -543,8 +653,11 @@ mod tests {
             contrast: 1.0,
             saturation: 1.0,
             sharpness: 0.0,
-            fit_mode: FitMode::Fill,
+            fit_mode: crate::config::FitMode::Fill,
             default_fps: 60,
+            width: None,
+            height: None,
+            file_size_bytes: None,
             missing: false,
         });
         index.upsert(LibraryEntry {
@@ -565,6 +678,9 @@ mod tests {
             sharpness: 0.35,
             fit_mode: FitMode::Fit,
             default_fps: 30,
+            width: None,
+            height: None,
+            file_size_bytes: None,
             missing: false,
         });
 
@@ -683,5 +799,152 @@ preview = "preview.png"
         assert!(second.len() <= 64, "len={}", second.len());
         assert_ne!(first, second);
         assert!(crate::package::validate_package_id(&second).is_ok());
+    }
+
+    #[test]
+    fn formats_entry_meta_line_and_hides_missing_or_zero_fields() {
+        let mut entry = LibraryEntry {
+            id: "binh-minh-2026".to_string(),
+            title: "Bình minh [2026]".to_string(),
+            author: String::new(),
+            kind: PackageKind::Video,
+            source_path: PathBuf::from("Hình nền [2026]/bình minh.mp4"),
+            package_dir: None,
+            preview_path: None,
+            tags: Vec::new(),
+            favorite: false,
+            volume: 0.0,
+            speed: 1.0,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            sharpness: 0.0,
+            fit_mode: crate::config::FitMode::Fill,
+            default_fps: 60,
+            width: Some(3840),
+            height: Some(2160),
+            file_size_bytes: Some(66_794_291),
+            missing: false,
+        };
+        assert_eq!(
+            format_entry_meta_line(&entry, "Video"),
+            "Video · 3840x2160 · 60fps · 63.7 MB"
+        );
+        entry.width = Some(0);
+        entry.height = Some(0);
+        entry.file_size_bytes = Some(0);
+        assert_eq!(format_entry_meta_line(&entry, "Video"), "Video · 60fps");
+
+        entry.kind = PackageKind::Image;
+        entry.width = Some(1920);
+        entry.height = Some(1080);
+        entry.file_size_bytes = Some(430_080);
+        assert_eq!(
+            format_entry_meta_line(&entry, "Ảnh"),
+            "Ảnh · 1920x1080 · 420 KB"
+        );
+
+        let legacy_json = r#"{
+            "entries": [{
+                "id": "old",
+                "title": "Old Clip",
+                "kind": "video",
+                "source_path": "old.mp4"
+            }]
+        }"#;
+        let parsed: LibraryIndex = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.entries[0].width, None);
+        assert_eq!(parsed.entries[0].height, None);
+        assert_eq!(parsed.entries[0].file_size_bytes, None);
+        assert_eq!(
+            format_entry_meta_line(&parsed.entries[0], "Video"),
+            "Video · 60fps"
+        );
+    }
+
+    #[test]
+    fn v11_r5_save_sanitizes_nan_inf_and_handles_percent_vn_parent_dir() {
+        let root = std::env::temp_dir().join(format!("vela_r5_lib_{}", std::process::id()));
+        let vn_dir = root.join("Hình nền %100% [2026] & 'test'");
+        fs::create_dir_all(&vn_dir).unwrap();
+        let src = vn_dir.join("bình minh %04d & 100% 'clip'.mp4");
+        fs::write(&src, b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isom").unwrap();
+
+        let mut lib = LibraryIndex::default();
+        let mut entry = lib.import_media_file(&src, None).unwrap();
+        // Mutate directly with non-finite floats to simulate bad caller state.
+        entry.volume = f32::NAN;
+        entry.speed = f32::INFINITY;
+        entry.brightness = f32::NEG_INFINITY;
+        entry.contrast = f32::NAN;
+        entry.saturation = 999.0;
+        entry.sharpness = -5.0;
+        lib.entries[0] = entry;
+
+        let idx_path = vn_dir.join("library.json");
+        lib.save(&idx_path).unwrap();
+        let raw = fs::read_to_string(&idx_path).unwrap();
+        for field in [
+            "volume",
+            "speed",
+            "brightness",
+            "contrast",
+            "saturation",
+            "sharpness",
+        ] {
+            assert!(
+                !raw.contains(&format!("\"{field}\": null")),
+                "unexpected null for {field} in {raw}"
+            );
+        }
+        let reloaded = LibraryIndex::load(&idx_path).unwrap();
+        assert_eq!(reloaded.entries[0].volume, 0.0);
+        assert_eq!(reloaded.entries[0].speed, 1.0);
+        assert_eq!(reloaded.entries[0].brightness, 0.0);
+        assert_eq!(reloaded.entries[0].contrast, 1.0);
+        assert_eq!(reloaded.entries[0].saturation, 2.0);
+        assert_eq!(reloaded.entries[0].sharpness, 0.0);
+
+        // Verify Config::normalize & PlaybackParams::sanitized under NaN/Inf/extremes.
+        let mut cfg = crate::config::Config::default();
+        cfg.audio.master_volume = f32::NAN;
+        cfg.performance.max_fps = 999;
+        cfg.performance.occlusion_fps = 0;
+        cfg.taskbar.opacity = 250;
+        cfg.normalize();
+        assert_eq!(cfg.audio.master_volume, 0.5);
+        assert_eq!(cfg.performance.max_fps, 240);
+        assert_eq!(cfg.performance.occlusion_fps, 1);
+        assert_eq!(cfg.taskbar.opacity, 100);
+
+        let pp = crate::ipc::PlaybackParams {
+            speed: f32::NAN,
+            brightness: f32::INFINITY,
+            contrast: f32::NEG_INFINITY,
+            saturation: 999.0,
+            sharpness: -1.0,
+            fit_mode: crate::config::FitMode::Fill,
+        }
+        .sanitized();
+        assert_eq!(pp.speed, 1.0);
+        assert_eq!(pp.brightness, 0.0);
+        assert_eq!(pp.contrast, 1.0);
+        assert_eq!(pp.saturation, 2.0);
+        assert_eq!(pp.sharpness, 0.0);
+
+        // Fuzz empty, corrupt UTF-8, truncated files for config/library/playlists.
+        let bad_cfg = root.join("bad_config.toml");
+        fs::write(&bad_cfg, [0xFFu8, 0xFE, 0x00, 0x80]).unwrap();
+        assert!(crate::config::load_config(&bad_cfg).is_err());
+        let bad_lib = root.join("bad_lib.json");
+        fs::write(&bad_lib, b"").unwrap();
+        assert!(LibraryIndex::load(&bad_lib).is_err());
+        fs::write(&bad_lib, b"{\"entries\":[").unwrap();
+        assert!(LibraryIndex::load(&bad_lib).is_err());
+        let bad_pl = root.join("bad_pl.json");
+        fs::write(&bad_pl, b"not json").unwrap();
+        assert!(crate::playlist::PlaylistStore::load(&bad_pl).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

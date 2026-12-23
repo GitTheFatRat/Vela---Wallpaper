@@ -36,16 +36,30 @@ pub fn build_daemon_backend_order(
     order
 }
 
+pub const MAX_TEXTURE_DIM: u32 = 16_384;
+pub const CUSTOM_SHADER_TIME_PERIOD_SECS: f64 = 3600.0;
+
+/// Wraps elapsed shader time in `f64` before casting to `f32` to preserve sub-ms precision over long uptimes.
+pub fn wrap_shader_time_f64(elapsed_secs: f64) -> f32 {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        return 0.0;
+    }
+    let wrapped = elapsed_secs.rem_euclid(CUSTOM_SHADER_TIME_PERIOD_SECS) as f32;
+    if wrapped == 0.0 {
+        0.0
+    } else {
+        wrapped
+    }
+}
+
 /// Packs `(width, height, time_secs, 0.0)` into the 80-byte shared uniform buffer for custom `.wgsl` shaders.
 pub fn build_custom_shader_uniforms(width: u32, height: u32, time_secs: f32) -> [u8; 80] {
     let mut bytes = [0u8; 80];
-    bytes[0..4].copy_from_slice(&(width.max(1) as f32).to_le_bytes());
-    bytes[4..8].copy_from_slice(&(height.max(1) as f32).to_le_bytes());
-    let t = if time_secs.is_finite() {
-        time_secs.max(0.0)
-    } else {
-        0.0
-    };
+    let w = width.clamp(1, MAX_TEXTURE_DIM) as f32;
+    let h = height.clamp(1, MAX_TEXTURE_DIM) as f32;
+    let t = wrap_shader_time_f64(f64::from(time_secs));
+    bytes[0..4].copy_from_slice(&w.to_le_bytes());
+    bytes[4..8].copy_from_slice(&h.to_le_bytes());
     bytes[8..12].copy_from_slice(&t.to_le_bytes());
     bytes
 }
@@ -76,6 +90,7 @@ pub struct MediaGpuRenderer {
     custom_shader_active: bool,
     shader_start: Instant,
     bind_group: wgpu::BindGroup,
+    default_pipeline: wgpu::RenderPipeline,
     pipeline: wgpu::RenderPipeline,
     pub surfaces: Vec<DaemonSurface>,
 }
@@ -121,21 +136,35 @@ fn create_media_texture(
     )
 }
 
+fn pop_error_scopes(
+    validation: wgpu::ErrorScopeGuard,
+    oom: wgpu::ErrorScopeGuard,
+    internal: wgpu::ErrorScopeGuard,
+) -> Option<String> {
+    let err_int = pollster::block_on(internal.pop());
+    let err_oom = pollster::block_on(oom.pop());
+    let err_val = pollster::block_on(validation.pop());
+    err_val.or(err_oom).or(err_int).map(|e| e.to_string())
+}
+
 fn build_post_pipeline(
     device: &wgpu::Device,
     bind_group_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
     wgsl_source: &str,
 ) -> Result<wgpu::RenderPipeline, String> {
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let cleaned = vela_core::config::strip_utf8_bom(wgsl_source);
+    let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("vela-daemon-shader"),
-        source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+        source: wgpu::ShaderSource::Wgsl(cleaned.into()),
     });
     let info = pollster::block_on(shader.get_compilation_info());
     for msg in info.messages {
         if msg.message_type == wgpu::CompilationMessageType::Error {
-            let _ = pollster::block_on(scope.pop());
+            let _ = pop_error_scopes(validation_scope, oom_scope, internal_scope);
             return Err(format!("WGSL compile error: {}", msg.message));
         }
     }
@@ -169,8 +198,8 @@ fn build_post_pipeline(
         multiview_mask: None,
         cache: None,
     });
-    if let Some(err) = pollster::block_on(scope.pop()) {
-        return Err(format!("WGSL pipeline validation error: {err}"));
+    if let Some(err) = pop_error_scopes(validation_scope, oom_scope, internal_scope) {
+        return Err(format!("WGSL pipeline error: {err}"));
     }
     Ok(pipeline)
 }
@@ -366,6 +395,7 @@ fn try_init_media_backend(
         custom_shader_active: false,
         shader_start: Instant::now(),
         bind_group,
+        default_pipeline: pipeline.clone(),
         pipeline,
         surfaces,
     })
@@ -381,7 +411,7 @@ fn create_post_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: None,
+                    min_binding_size: std::num::NonZeroU64::new(80),
                 },
                 count: None,
             },
@@ -454,7 +484,27 @@ impl MediaGpuRenderer {
     }
 
     pub fn upload_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) {
-        let (w, h) = (width.max(1), height.max(1));
+        if width == 0 || height == 0 || width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM {
+            tracing::warn!(
+                width,
+                height,
+                "skipping RGBA upload with invalid dimensions"
+            );
+            return;
+        }
+        let needed = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4));
+        if needed.is_none_or(|n| rgba.len() < n) {
+            tracing::warn!(
+                width,
+                height,
+                actual = rgba.len(),
+                "skipping RGBA upload with short buffer"
+            );
+            return;
+        }
+        let (w, h) = (width, height);
         if self.texture_size != (w, h) || self.texture_is_nv12 {
             let (tex, view) = create_media_texture(&self.device, w, h);
             self.bind_group = create_bind_group(
@@ -491,12 +541,63 @@ impl MediaGpuRenderer {
         );
     }
 
+    fn write_texture_plane(
+        &self,
+        texture: &wgpu::Texture,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        bytes_per_row: u32,
+    ) {
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
     /// Uploads compact NV12 `Y` (`R8Unorm`) and interleaved `UV` (`Rg8Unorm`) planes for GPU conversion.
     pub fn upload_nv12(&mut self, width: u32, height: u32, y_plane: &[u8], uv_plane: &[u8]) {
         let w = width.max(2) & !1;
         let h = height.max(2) & !1;
+        if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM {
+            tracing::warn!(
+                width,
+                height,
+                "skipping NV12 upload exceeding max dimension"
+            );
+            return;
+        }
         let uv_w = w / 2;
         let uv_h = h / 2;
+        let y_need = (w as usize).checked_mul(h as usize);
+        let uv_need = (uv_w as usize)
+            .checked_mul(uv_h as usize)
+            .and_then(|px| px.checked_mul(2));
+        if y_need.is_none_or(|n| y_plane.len() < n) || uv_need.is_none_or(|n| uv_plane.len() < n) {
+            tracing::warn!(
+                width = w,
+                height = h,
+                y_len = y_plane.len(),
+                uv_len = uv_plane.len(),
+                "skipping NV12 upload with short plane buffer"
+            );
+            return;
+        }
         if self.texture_size != (w, h) || !self.texture_is_nv12 || self.texture_aux.is_none() {
             let (tex_y, view_y) = create_plane_texture(
                 &self.device,
@@ -525,55 +626,17 @@ impl MediaGpuRenderer {
             self.texture_size = (w, h);
             self.texture_is_nv12 = true;
         }
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            y_plane,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+        self.write_texture_plane(&self.texture, y_plane, w, h, w);
         if let Some(ref tex_uv) = self.texture_aux {
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tex_uv,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                uv_plane,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(uv_w * 2),
-                    rows_per_image: Some(uv_h),
-                },
-                wgpu::Extent3d {
-                    width: uv_w,
-                    height: uv_h,
-                    depth_or_array_layers: 1,
-                },
-            );
+            self.write_texture_plane(tex_uv, uv_plane, uv_w, uv_h, uv_w * 2);
         }
     }
 
     pub fn try_replace_shader(&mut self, wgsl_source: &str) -> Result<(), String> {
-        let next = build_post_pipeline(
-            &self.device,
-            &self.bind_group_layout,
-            self.format,
-            wgsl_source,
-        )?;
+        let cleaned = vela_core::package::validate_wgsl_bytes(wgsl_source.as_bytes())
+            .map_err(|err| err.to_string())?;
+        let next =
+            build_post_pipeline(&self.device, &self.bind_group_layout, self.format, &cleaned)?;
         self.pipeline = next;
         self.custom_shader_active = true;
         self.shader_start = Instant::now();
@@ -581,20 +644,14 @@ impl MediaGpuRenderer {
     }
 
     pub fn restore_default_shader(&mut self) {
-        if let Ok(next) = build_post_pipeline(
-            &self.device,
-            &self.bind_group_layout,
-            self.format,
-            POST_PASS_SHADER_SOURCE,
-        ) {
-            self.pipeline = next;
-            self.custom_shader_active = false;
-        }
+        self.pipeline = self.default_pipeline.clone();
+        self.custom_shader_active = false;
+        self.crossfade = 0.0;
     }
 
     pub fn render_all(&mut self, params: PostProcessParams, fit_mode: FitMode) {
         let (media_w, media_h) = self.texture_size;
-        let elapsed_secs = self.shader_start.elapsed().as_secs_f32();
+        let elapsed_secs = wrap_shader_time_f64(self.shader_start.elapsed().as_secs_f64());
         for idx in 0..self.surfaces.len() {
             let (sw, sh) = (
                 self.surfaces[idx].config.width,
@@ -668,6 +725,12 @@ impl MediaGpuRenderer {
 }
 
 #[cfg(test)]
+fn warp_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static WARP_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WARP_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod qa_round4_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -696,6 +759,7 @@ mod qa_round4_tests {
 
     #[test]
     fn qa_r4_default_wgsl_compiles_and_rejects_bad_syntax_and_huge_source() {
+        let _warp_lock = warp_test_guard();
         let Some((device, bgl)) = create_headless_warp_device() else {
             return;
         };
@@ -712,6 +776,7 @@ mod qa_round4_tests {
 
     #[test]
     fn qa_r4_bug_025_empty_or_missing_entrypoint_wgsl_passes_compile_check() {
+        let _warp_lock = warp_test_guard();
         let Some((device, bgl)) = create_headless_warp_device() else {
             return;
         };
@@ -935,6 +1000,7 @@ mod truth_r4_wgsl_tests {
 
     #[test]
     fn truth_r4_wgsl_readback_all_inspector_controls_and_fit_modes() {
+        let _warp_lock = warp_test_guard();
         let (device, queue, bgl) = warp_device();
         let mut rgba = Vec::with_capacity(64 * 64 * 4);
         for y in 0..64 {
@@ -1055,6 +1121,7 @@ mod truth_r4_wgsl_tests {
 
     #[test]
     fn truth_r4_custom_wgsl_shader_gets_uv_uniform_instead_of_resolution_and_time() {
+        let _warp_lock = warp_test_guard();
         let (device, queue, bgl) = warp_device();
         let own_shader = include_str!("shader.wgsl");
         let pipe = build_post_pipeline(
@@ -1179,5 +1246,261 @@ mod truth_r4_wgsl_tests {
             build_daemon_backend_order(RendererBackend::Auto, Some("dx12_warp"))[0],
             "dx12_warp"
         );
+    }
+
+    fn read_f32_le(bytes: &[u8], idx: usize) -> f32 {
+        let o = idx * 4;
+        f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+    }
+
+    fn draw_solid_shader_readback(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl: &wgpu::BindGroupLayout,
+        pipe: &wgpu::RenderPipeline,
+    ) -> Vec<u8> {
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let (_, view) = create_media_texture(device, 2, 2);
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sl-r15-u"),
+            size: 80,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ubytes = build_custom_shader_uniforms(16, 16, 1.0);
+        queue.write_buffer(&ubuf, 0, &ubytes);
+        let bg = create_bind_group(device, bgl, &ubuf, &sampler, &view, &view);
+        let rt = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sl-r15-rt"),
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let rtv = rt.create_view(&wgpu::TextureViewDescriptor::default());
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sl-r15-st"),
+            size: 256 * 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &rtv,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &rt,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(16),
+                },
+            },
+            wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(enc.finish()));
+        let sl = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        sl.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().expect("recv").expect("ok");
+        let mapped = sl.get_mapped_range().expect("map");
+        let out = mapped[0..64].to_vec();
+        drop(mapped);
+        staging.unmap();
+        out
+    }
+
+    #[test]
+    fn sl_r15_uniforms_wrap_time_sanitize_extremes_and_neutral_identity() {
+        // 30 days uptime (~2.592e6 s) must retain sub-ms precision when wrapped in f64 first.
+        let t0 = wrap_shader_time_f64(2_592_000.0);
+        let t1 = wrap_shader_time_f64(2_592_000.0 + (1.0 / 60.0));
+        assert!(((t1 - t0) - (1.0 / 60.0)).abs() < 0.001, "t0={t0} t1={t1}");
+        for bad in [
+            -5.0_f64,
+            -0.0_f64,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let w = wrap_shader_time_f64(bad);
+            assert_eq!(w.to_bits(), 0, "expected +0.0 for {bad:?}, got {w}");
+        }
+
+        // Custom shader uniform bounds: (0,0), (u32::MAX,u32::MAX), odd dims, NaN/-0.0 time.
+        let u_zero = build_custom_shader_uniforms(0, 0, -0.0);
+        assert_eq!(read_f32_le(&u_zero, 0), 1.0);
+        assert_eq!(read_f32_le(&u_zero, 1), 1.0);
+        assert_eq!(read_f32_le(&u_zero, 2).to_bits(), 0);
+        let u_max = build_custom_shader_uniforms(u32::MAX, u32::MAX, f32::NAN);
+        assert_eq!(read_f32_le(&u_max, 0), MAX_TEXTURE_DIM as f32);
+        assert_eq!(read_f32_le(&u_max, 1), MAX_TEXTURE_DIM as f32);
+        assert_eq!(read_f32_le(&u_max, 2).to_bits(), 0);
+        let poc_u = crate::renderer::build_uniform_bytes(0, u32::MAX, f32::INFINITY);
+        assert_eq!(read_f32_le(&poc_u, 0), 1.0);
+        assert_eq!(read_f32_le(&poc_u, 1), MAX_TEXTURE_DIM as f32);
+        assert_eq!(read_f32_le(&poc_u, 2).to_bits(), 0);
+
+        // PostProcessParams uniform packing sanitizes -0.0, NaN, Inf, bad UVs, and extreme tex_size.
+        let dirty = PostProcessParams {
+            brightness: -0.0,
+            contrast: f32::NAN,
+            saturation: f32::INFINITY,
+            blur: -0.0,
+            dim: -5.0,
+            speed: f32::NEG_INFINITY,
+            sharpness: f32::NAN,
+        };
+        let bytes = dirty.to_uniform_bytes_with_yuv(
+            [f32::NAN, -0.0, f32::INFINITY, 5000.0],
+            [-5000.0, f32::NEG_INFINITY, 0.0, -0.0],
+            f32::NAN,
+            false,
+            (0, u32::MAX),
+            true,
+            true,
+        );
+        assert_eq!(bytes.len(), 80);
+        assert_eq!(bytes.len() % 16, 0);
+        for i in 0..20 {
+            let v = read_f32_le(&bytes, i);
+            assert!(v.is_finite(), "slot {i} not finite: {v}");
+            if v == 0.0 {
+                assert_eq!(v.to_bits(), 0, "slot {i} retained -0.0");
+            }
+        }
+        assert_eq!(read_f32_le(&bytes, 17), 1.0);
+        assert_eq!(read_f32_le(&bytes, 18), 1.0 / (MAX_TEXTURE_DIM as f32));
+        assert_eq!(read_f32_le(&bytes, 19), 3.0);
+
+        // Neutral identity check including pure black (0,0,0) guarding pow(0.0, gamma).
+        let _warp_lock = warp_test_guard();
+        let (device, queue, bgl) = warp_device();
+        let src: Vec<u8> = [
+            0u8, 0, 0, 255, 64, 128, 192, 255, 255, 255, 255, 255, 12, 34, 56, 255,
+        ]
+        .into_iter()
+        .collect();
+        let out = render_wgsl_readback(
+            &device,
+            &queue,
+            &bgl,
+            2,
+            2,
+            &src,
+            2,
+            2,
+            PostProcessParams::default(),
+            FitMode::Fill,
+        );
+        assert_eq!(out.len(), src.len());
+        for (i, (&a, &b)) in src.iter().zip(&out).enumerate() {
+            assert!(
+                a.abs_diff(b) <= 1,
+                "neutral pixel mismatch at byte {i}: src={a} out={b}"
+            );
+        }
+    }
+
+    #[test]
+    fn sl_r15_error_scopes_and_shader_hot_switch_keep_previous_pipeline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _warp_lock = warp_test_guard();
+        let (device, queue, bgl) = warp_device();
+        let uncaptured = Arc::new(AtomicUsize::new(0));
+        let uc = Arc::clone(&uncaptured);
+        device.on_uncaptured_error(Arc::new(move |_| {
+            uc.fetch_add(1, Ordering::Relaxed);
+        }));
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        let shader_a = "\u{FEFF}@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { var p = array<vec2<f32>,3>(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0)); return vec4<f32>(p[i],0.0,1.0); } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0,0.0,0.0,1.0); }";
+        let shader_c = "@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { var p = array<vec2<f32>,3>(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0)); return vec4<f32>(p[i],0.0,1.0); } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0,0.0,1.0,1.0); }";
+        let bad_group = "@group(1) @binding(0) var<uniform> u: vec4<f32>; @vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { var p = array<vec2<f32>,3>(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0)); return vec4<f32>(p[i],0.0,1.0) + u * 0.0; } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0,1.0,0.0,1.0); }";
+        let loop_shader = "@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { var p = array<vec2<f32>,3>(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0)); return vec4<f32>(p[i],0.0,1.0); } @fragment fn fs_main() -> @location(0) vec4<f32> { loop { } }";
+        let big_uniform = "@group(0) @binding(0) var<uniform> u: array<vec4<f32>, 16>; @vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { var p = array<vec2<f32>,3>(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0)); return vec4<f32>(p[i],0.0,1.0) + u[0] * 0.0; } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0,1.0,0.0,1.0); }";
+
+        // Infinite loop shader compiles cleanly without hanging Naga (do not draw it on GPU).
+        let _ = build_post_pipeline(&device, &bgl, fmt, loop_shader);
+        // Oversized uniform struct (> 80-byte shared buffer) must fail at pipeline creation time
+        // (caught inside ErrorScope via min_binding_size = 80), never slipping into draw().
+        let big_pipe = build_post_pipeline(&device, &bgl, fmt, big_uniform);
+        println!(
+            "SL_R15_BIG_UNIFORM: pipe_is_err={} err={:?}",
+            big_pipe.is_err(),
+            big_pipe.as_ref().err()
+        );
+        assert!(
+            big_pipe.is_err(),
+            "expected oversized 256-byte uniform shader rejected at pipeline creation"
+        );
+        // Bundled shader.wgsl (16-byte uniform struct <= 80) must still compile cleanly.
+        assert!(build_post_pipeline(&device, &bgl, fmt, include_str!("shader.wgsl")).is_ok());
+
+        // Hot-switch A (valid red with BOM) -> B (multiple invalid shaders) -> C (valid blue).
+        let mut active = build_post_pipeline(&device, &bgl, fmt, shader_a).expect("shader A");
+        for bad in ["", "bad wgsl @@@", bad_group, "@vertex fn vs_main() {}"] {
+            let res = build_post_pipeline(&device, &bgl, fmt, bad);
+            assert!(res.is_err(), "expected invalid shader rejected: {bad:?}");
+        }
+        let px_a = draw_solid_shader_readback(&device, &queue, &bgl, &active);
+        assert!(
+            px_a[0] > 200 && px_a[2] < 20,
+            "Shader A stayed red: {:?}",
+            &px_a[0..4]
+        );
+
+        active = build_post_pipeline(&device, &bgl, fmt, shader_c).expect("shader C");
+        let px_c = draw_solid_shader_readback(&device, &queue, &bgl, &active);
+        assert!(
+            px_c[2] > 200 && px_c[0] < 20,
+            "Shader C switched blue: {:?}",
+            &px_c[0..4]
+        );
+
+        // Restoring default shader compiles cleanly after custom shaders.
+        let _default_p = build_post_pipeline(&device, &bgl, fmt, POST_PASS_SHADER_SOURCE)
+            .expect("default shader restored");
+        assert_eq!(uncaptured.load(Ordering::Relaxed), 0);
     }
 }

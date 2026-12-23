@@ -73,7 +73,7 @@ pub fn clear_dir_contents(dir: &Path) -> Result<(usize, u64), VelaError> {
     Ok((removed_files, freed_bytes))
 }
 
-/// Replaces personal Windows/Linux home prefixes (all drive letters) and username with `<USER>`.
+/// Replaces personal home prefixes, username, URL credentials, query tokens, and bearer tokens.
 pub fn redact_personal_paths(input: &str, username_hint: Option<&str>) -> String {
     let hint = username_hint.map(str::trim).filter(|u| u.len() >= 2);
     let mut out = redact_windows_drive_users(input, '\\', hint);
@@ -90,6 +90,138 @@ pub fn redact_personal_paths(input: &str, username_hint: Option<&str>) -> String
         let unix_end = format!("/{user}");
         out = replace_unicode_case_insensitive_boundary(&out, &unix_end, "/<USER>");
     }
+    redact_secrets_and_urls(&out)
+}
+
+/// Strips control characters (preventing CR/LF log injection) and caps UTF-8 length safely.
+pub fn sanitize_single_line_log(input: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_bytes));
+    let mut prev_space = true;
+    for ch in input.chars() {
+        let normalized = if ch.is_control() || ch == '\t' {
+            ' '
+        } else {
+            ch
+        };
+        if normalized == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if out.len() + normalized.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(normalized);
+    }
+    out.trim_end().to_string()
+}
+
+fn redact_secrets_and_urls(text: &str) -> String {
+    let mut out = redact_url_userinfo(text);
+    out = redact_query_secrets(&out);
+    redact_bearer_tokens(&out)
+}
+
+fn redact_url_userinfo(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("://") {
+        let auth_start = cursor + rel + 3;
+        out.push_str(&text[cursor..auth_start]);
+        let rest = &text[auth_start..];
+        let end_auth = rest
+            .find(|c: char| {
+                matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | ']') || c.is_whitespace()
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..end_auth];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("<REDACTED>@");
+            cursor = auth_start + at_pos + 1;
+        } else {
+            cursor = auth_start;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn redact_query_secrets(text: &str) -> String {
+    const KEYS: [&str; 11] = [
+        "access_token=",
+        "api_key=",
+        "apikey=",
+        "signature=",
+        "password=",
+        "token=",
+        "secret=",
+        "auth=",
+        "pass=",
+        "sig=",
+        "key=",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let rest_lower = &lower[cursor..];
+        let mut matched: Option<(usize, usize)> = None;
+        for key in KEYS {
+            if let Some(rel) = rest_lower.find(key) {
+                let abs = cursor + rel;
+                let prev = text[..abs].chars().next_back();
+                if matches!(prev, Some('?' | '&' | ';'))
+                    && matched.is_none_or(|(best, _)| abs < best)
+                {
+                    matched = Some((abs, key.len()));
+                }
+            }
+        }
+        let Some((pos, key_len)) = matched else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let val_start = pos + key_len;
+        out.push_str(&text[cursor..val_start]);
+        out.push_str("<REDACTED>");
+        let val_end = text[val_start..]
+            .find(|c: char| {
+                matches!(c, '&' | '#' | '"' | '\'' | ')' | ']' | '>' | ',') || c.is_whitespace()
+            })
+            .map(|off| val_start + off)
+            .unwrap_or(text.len());
+        cursor = val_end;
+    }
+    out
+}
+
+fn redact_bearer_tokens(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let needle = "bearer ";
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(needle) {
+        let pos = cursor + rel;
+        let prev = text[..pos].chars().next_back();
+        if prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            out.push_str(&text[cursor..pos + needle.len()]);
+            cursor = pos + needle.len();
+            continue;
+        }
+        let val_start = pos + needle.len();
+        out.push_str(&text[cursor..val_start]);
+        out.push_str("<REDACTED>");
+        let val_end = text[val_start..]
+            .find(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']') || c.is_whitespace())
+            .map(|off| val_start + off)
+            .unwrap_or(text.len());
+        cursor = val_end;
+    }
+    out.push_str(&text[cursor..]);
     out
 }
 
@@ -276,7 +408,9 @@ pub fn build_system_report(input: SystemReportInput<'_>) -> SystemReport {
     let start = input.log_lines.len().saturating_sub(MAX_REPORT_LOG_LINES);
     let recent_logs = input.log_lines[start..]
         .iter()
-        .map(|line| redact_personal_paths(line, input.username_hint))
+        .map(|line| {
+            sanitize_single_line_log(&redact_personal_paths(line, input.username_hint), 4096)
+        })
         .collect();
 
     let mut clean_cfg = input.config.clone();

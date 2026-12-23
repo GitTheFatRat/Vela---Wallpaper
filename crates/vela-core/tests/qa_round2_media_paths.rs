@@ -248,9 +248,13 @@ fn qa_r2_bug_015_thumbnail_args_missing_nostdin_and_percent_risk() {
         args.iter().any(|a| a == "-nostdin"),
         "expected -nostdin in thumbnail ffmpeg args: {args:?}"
     );
+    assert!(
+        args.windows(2).any(|w| w[0] == "-update" && w[1] == "1"),
+        "expected -update 1 in thumbnail ffmpeg args: {args:?}"
+    );
     assert_eq!(
         args.last().map(String::as_str),
-        Some(r"C:\tmp\100%%out.jpg"),
-        "expected %% escaped in output path: {args:?}"
+        Some(r"C:\tmp\100%out.jpg"),
+        "expected raw %%-preserving output path with -update 1: {args:?}"
     );
 }

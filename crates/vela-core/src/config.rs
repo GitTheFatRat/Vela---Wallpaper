@@ -186,6 +186,12 @@ pub struct PerformanceConfig {
     pub occlusion_fps: u32,
     pub hwaccel_mode: HwAccelMode,
     pub video_backend: VideoBackendMode,
+    #[serde(default = "default_true")]
+    pub pause_on_lock: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for PerformanceConfig {
@@ -200,6 +206,7 @@ impl Default for PerformanceConfig {
             occlusion_fps: DEFAULT_OCCLUSION_FPS,
             hwaccel_mode: HwAccelMode::default(),
             video_backend: VideoBackendMode::default(),
+            pause_on_lock: true,
         }
     }
 }
@@ -306,6 +313,8 @@ pub struct GeneralConfig {
     pub theme: UiTheme,
     pub start_with_windows: bool,
     pub check_updates: bool,
+    #[serde(default)]
+    pub update_repo: Option<String>,
     pub tray_hotkeys: BTreeMap<String, String>,
 }
 
@@ -316,6 +325,7 @@ impl Default for GeneralConfig {
             theme: UiTheme::default(),
             start_with_windows: false,
             check_updates: true,
+            update_repo: None,
             tray_hotkeys: BTreeMap::new(),
         }
     }
@@ -325,7 +335,8 @@ impl Config {
     /// Clamps numeric bounds and normalizes string fields in place.
     pub fn normalize(&mut self) {
         if self.audio.master_volume.is_finite() {
-            self.audio.master_volume = self.audio.master_volume.clamp(0.0, 1.0);
+            let v = self.audio.master_volume.clamp(0.0, 1.0);
+            self.audio.master_volume = if v == 0.0 { 0.0 } else { v };
         } else {
             self.audio.master_volume = DEFAULT_MASTER_VOLUME;
         }
@@ -368,7 +379,56 @@ impl Config {
         } else {
             cache_dir.to_string()
         };
+
+        self.general.update_repo = self
+            .general
+            .update_repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
     }
+}
+
+/// Strips a single leading UTF-8 BOM (`\u{FEFF}`) written by Windows Notepad / PowerShell 5.1.
+pub fn strip_utf8_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{FEFF}').unwrap_or(raw)
+}
+
+/// Generates a collision-free sibling temp path using PID and an atomic monotonic counter.
+pub fn atomic_temp_path(target: &Path) -> PathBuf {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state.tmp".to_string());
+    let tmp_name = format!("{file_name}.tmp.{}.{seq}", std::process::id());
+    match target.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    }
+}
+
+/// Atomically writes `bytes` to `path` via unique sibling temp file, `sync_all`, and `rename`.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), VelaError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|source| VelaError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    let tmp_path = atomic_temp_path(path);
+    write_and_sync(&tmp_path, bytes)?;
+    if let Err(source) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VelaError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
 }
 
 /// Loads `config.toml`, returning `Config::default()` if the file does not exist yet.
@@ -384,10 +444,11 @@ pub fn load_config(path: &Path) -> Result<Config, VelaError> {
         }
     };
 
-    let mut config: Config = toml::from_str(&raw).map_err(|source| VelaError::ConfigParse {
-        path: path.to_path_buf(),
-        source: Box::new(source),
-    })?;
+    let mut config: Config =
+        toml::from_str(strip_utf8_bom(&raw)).map_err(|source| VelaError::ConfigParse {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })?;
     config.normalize();
     Ok(config)
 }
@@ -398,41 +459,7 @@ pub fn save_config(path: &Path, config: &Config) -> Result<(), VelaError> {
     normalized.normalize();
     let serialized = toml::to_string_pretty(&normalized)
         .map_err(|source| VelaError::ConfigSerialize { source })?;
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|source| VelaError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-    }
-
-    let tmp_path = build_temp_path(path);
-    write_and_sync(&tmp_path, serialized.as_bytes())?;
-
-    if let Err(source) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(VelaError::Io {
-            path: path.to_path_buf(),
-            source,
-        });
-    }
-
-    Ok(())
-}
-
-fn build_temp_path(target: &Path) -> PathBuf {
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config.toml".to_string());
-    let tmp_name = format!("{file_name}.tmp.{}.{seq}", std::process::id());
-    match target.parent() {
-        Some(parent) => parent.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    }
+    atomic_write_bytes(path, serialized.as_bytes())
 }
 
 fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), VelaError> {

@@ -202,7 +202,8 @@ fn truth_r8_system_report_and_updates_and_vela_manifest_gaps() {
     let state_src = read_src("crates/vela-ui/src/state.rs");
     let diag_src = read_src("crates/vela-ui/src/pages/diagnostics.rs");
     let pkg_src = read_src("crates/vela-core/src/package.rs");
-    let updates_disabled_honestly = state_src.contains("RELEASE_REPO_URL: Option<&str> = None;")
+    let updates_configurable = state_src.contains("check_github_updates_live")
+        && diag_src.contains("diagnostics.update_repo")
         && diag_src.contains("add_enabled(\n            updates_enabled,")
         && diag_src.contains("diagnostics.updates_unconfigured");
     let report_fn_start = state_src
@@ -214,10 +215,10 @@ fn truth_r8_system_report_and_updates_and_vela_manifest_gaps() {
         pkg_src.contains("pub default_brightness:") && pkg_src.contains("pub default_sharpness:");
     let leaked = redact_personal_paths(r"profile=D:\Users\Nguyen Van A", Some("Nguyen Van A"));
     assert!(
-        updates_disabled_honestly
+        updates_configurable
             && report_uses_live_backend
             && manifest_keeps_tuning
             && !leaked.contains("Van A"),
-        "TRUTH-022: updates must be honestly disabled, report uses engine_active_backend, .vela keeps tuning, redaction covers spaced username without trailing slash (got '{leaked}')"
+        "TRUTH-022: updates must be configurable via general.update_repo, report uses engine_active_backend, .vela keeps tuning, redaction covers spaced username without trailing slash (got '{leaked}')"
     );
 }

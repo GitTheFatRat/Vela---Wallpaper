@@ -107,8 +107,13 @@ fn truth_r9_autostart_missed_when_saved_offline_and_workers_partial() {
     let sd_start = state_src
         .find("pub fn shutdown_background_workers(")
         .expect("shutdown_background_workers");
-    let sd_body = &state_src[sd_start..(sd_start + 900).min(state_src.len())];
-    let waits_thumbs = sd_body.contains("thumb_running");
+    let sd_after = &state_src[sd_start..];
+    let sd_end = sd_after[10..]
+        .find("\n    pub fn ")
+        .map(|i| i + 10)
+        .unwrap_or(sd_after.len());
+    let sd_body = &sd_after[..sd_end];
+    let waits_thumbs = sd_body.contains("thumb_cancel") && sd_body.contains("thumb_worker_active");
 
     assert!(
         syncs_autostart_on_boot && waits_thumbs,

@@ -1,5 +1,5 @@
 use eframe::egui::{self, CornerRadius, Stroke};
-use vela_core::library::LibraryEntry;
+use vela_core::library::{format_entry_meta_line, LibraryEntry};
 use vela_core::package::PackageKind;
 
 use crate::state::UiState;
@@ -95,25 +95,25 @@ pub fn draw_preview_box(
     } else {
         kind_label.to_string()
     };
+    let badge_font = egui::FontId::monospace(10.5);
+    let badge_fg = egui::Color32::from_rgb(0xED, 0xED, 0xEF);
+    let badge_galley = ui.painter().layout_no_wrap(badge, badge_font, badge_fg);
+    let badge_w = (badge_galley.size().x + 12.0).min((rect.width() - 12.0).max(0.0));
     let badge_rect = egui::Rect::from_min_size(
         rect.left_bottom() + egui::vec2(6.0, -22.0),
-        egui::vec2(
-            (badge.len() as f32 * 6.8 + 10.0).min(rect.width() - 12.0),
-            16.0,
-        ),
+        egui::vec2(badge_w, 16.0),
     );
     ui.painter().rect_filled(
         badge_rect,
         CornerRadius::same(4),
         egui::Color32::from_rgba_unmultiplied(0x14, 0x14, 0x16, 200),
     );
-    ui.painter().text(
-        badge_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        badge,
-        egui::FontId::monospace(10.5),
-        egui::Color32::from_rgb(0xED, 0xED, 0xEF),
+    let text_pos = egui::pos2(
+        badge_rect.left() + ((badge_rect.width() - badge_galley.size().x) * 0.5).max(0.0),
+        badge_rect.center().y - badge_galley.size().y * 0.5,
     );
+    let clipped = ui.painter().with_clip_rect(badge_rect);
+    clipped.galley(text_pos, badge_galley, badge_fg);
     resp
 }
 
@@ -303,6 +303,24 @@ fn show_library_card(
                     egui::Label::new(entry.title.as_str()).truncate(),
                 );
                 let _ = title_resp.on_hover_text(&entry.title);
+                let kind_label = match entry.kind {
+                    PackageKind::Video => state.catalog.t("library.kind_video"),
+                    PackageKind::Shader => state.catalog.t("library.kind_shader"),
+                    PackageKind::Image => state.catalog.t("library.kind_image"),
+                };
+                let meta_line = format_entry_meta_line(entry, kind_label);
+                if !meta_line.is_empty() {
+                    let meta_resp = ui.add_sized(
+                        [inner_w, 15.0],
+                        egui::Label::new(
+                            egui::RichText::new(&meta_line)
+                                .size(11.0)
+                                .color(palette.text_muted),
+                        )
+                        .truncate(),
+                    );
+                    let _ = meta_resp.on_hover_text(meta_line);
+                }
                 if entry.missing {
                     ui.add_space(4.0);
                     ui.colored_label(palette.warning, state.catalog.t("library.missing"));

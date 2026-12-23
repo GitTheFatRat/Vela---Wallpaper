@@ -80,13 +80,17 @@ fn truth_r4_wgpu_path_ignores_max_fps_and_drops_yuv_metadata_and_crossfade() {
 
 #[test]
 fn truth_r4_audio_and_volume_path_is_stubbed_end_to_end() {
+    let audio = read_src("crates/vela-engine/src/platform/windows/audio.rs");
     let daemon = read_src("crates/vela-engine/src/daemon.rs");
     let settings = read_src("crates/vela-ui/src/pages/settings.rs");
     let inspector = read_src("crates/vela-ui/src/pages/inspector.rs");
     assert!(
-        daemon.contains("Audio playback is not supported in Vela v1.0")
-            && settings.contains("add_enabled(\n        false,\n        egui::Slider::new(&mut state.settings.master_volume")
-            && inspector.contains("add_enabled_ui(false"),
-        "TRUTH-012: audio controls must be honestly disabled in UI and IPC must return unsupported error"
+        audio.contains("AudioPlaybackGuard")
+            && audio.contains("IAudioMeterInformation")
+            && daemon.contains("IpcRequest::ToggleMute")
+            && !daemon.contains("Audio playback is not supported in Vela v1.0")
+            && !settings.contains("add_enabled(\n        false,\n        egui::Slider::new(&mut state.settings.master_volume")
+            && !inspector.contains("add_enabled_ui(false"),
+        "TRUTH-012: v1.1 must wire MF/WASAPI audio, auto-mute meter, ToggleMute IPC, and unlocked controls"
     );
 }

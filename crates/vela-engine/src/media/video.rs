@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -26,7 +26,10 @@ pub const DEFAULT_FFMPEG_THREADS: u32 = 1;
 /// Compact ring buffer bound inside `vela-engine` (2 frames keeps memory low while smoothing jitter).
 pub const DEFAULT_RING_BUFFER_CAPACITY: usize = 2;
 const MAX_STDERR_LINES: usize = 20;
+const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_RECYCLED_BUFFERS: usize = 3;
+const MAX_NV12_PIPE_DIM: u32 = 16_384;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoDecodeBackend {
@@ -117,6 +120,16 @@ impl VideoFrame {
     }
 }
 
+/// Computes exponential retry backoff for `wgpu` `start_video_decoder` failures (`500ms..=10s`).
+pub fn compute_video_retry_backoff(consecutive_failures: u32) -> Duration {
+    let exp = consecutive_failures.min(5);
+    let ms = 500u64.saturating_mul(1u64 << exp);
+    Duration::from_millis(ms.min(10_000))
+}
+
+/// Shared abort hook allowing `DecodeWorker::stop()` to kill a blocked child process immediately.
+pub type ChildAbortHandle = Arc<dyn Fn() + Send + Sync>;
+
 /// Replacement boundary between the decode worker and concrete decoders (`ffmpeg-next` or mock).
 pub trait VideoDecoder: Send {
     fn backend(&self) -> VideoDecodeBackend;
@@ -127,6 +140,10 @@ pub trait VideoDecoder: Send {
         self.next_frame()
     }
     fn reset(&mut self) -> Result<(), MediaError>;
+    /// Optional lock-free/thread-safe handle that interrupts a blocking `next_frame` read on `stop()`.
+    fn abort_handle(&self) -> Option<ChildAbortHandle> {
+        None
+    }
 }
 
 /// Bounded FIFO frame buffer protecting RAM/VRAM when decode runs faster than render.
@@ -238,6 +255,7 @@ where
 /// Runs video decoding on a dedicated background thread into a bounded `FrameRingBuffer`.
 pub struct DecodeWorker {
     stop_flag: Arc<AtomicBool>,
+    abort_handle: Option<ChildAbortHandle>,
     buffer: Arc<Mutex<FrameRingBuffer>>,
     free_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     active_backend: Arc<AtomicU8>,
@@ -247,6 +265,7 @@ pub struct DecodeWorker {
 impl DecodeWorker {
     pub fn spawn(mut decoder: Box<dyn VideoDecoder>, buffer_capacity: usize) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let abort_handle = decoder.abort_handle();
         let buffer = Arc::new(Mutex::new(FrameRingBuffer::new(buffer_capacity)));
         let free_pool = Arc::new(Mutex::new(Vec::<Vec<u8>>::with_capacity(
             MAX_RECYCLED_BUFFERS,
@@ -308,6 +327,7 @@ impl DecodeWorker {
 
         Self {
             stop_flag,
+            abort_handle,
             buffer,
             free_pool,
             active_backend,
@@ -341,6 +361,9 @@ impl DecodeWorker {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(ref abort) = self.abort_handle {
+            abort();
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -400,6 +423,7 @@ pub fn build_ffmpeg_playback_args_ex(
     let even_w = width.max(2) & !1;
     let even_h = height.max(2) & !1;
     let mut args = vec![
+        "-nostdin".to_string(),
         "-v".to_string(),
         "error".to_string(),
         "-threads".to_string(),
@@ -434,6 +458,12 @@ pub fn build_ffmpeg_playback_args_ex(
 pub fn nv12_frame_byte_len(width: u32, height: u32) -> Result<usize, MediaError> {
     let even_w = width.max(2) & !1;
     let even_h = height.max(2) & !1;
+    if even_w > MAX_NV12_PIPE_DIM || even_h > MAX_NV12_PIPE_DIM {
+        return Err(MediaError::VideoDecode {
+            backend: "ffmpeg-pipe".to_string(),
+            reason: format!("nv12 dimensions exceed max {MAX_NV12_PIPE_DIM}: {even_w}x{even_h}"),
+        });
+    }
     let y_bytes = (even_w as usize)
         .checked_mul(even_h as usize)
         .ok_or_else(|| MediaError::VideoDecode {
@@ -503,20 +533,83 @@ pub fn read_raw_nv12_frame<R: Read>(
     read_raw_nv12_frame_into(reader, width, height, pts_ms, Vec::new())
 }
 
+fn drain_tail_bytes<R: Read>(mut stream: R, max_bytes: usize) -> Vec<u8> {
+    let mut tail = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if max_bytes == 0 {
+                    continue;
+                }
+                let slice = &chunk[..n];
+                if slice.len() >= max_bytes {
+                    tail.clear();
+                    tail.extend_from_slice(&slice[slice.len() - max_bytes..]);
+                } else {
+                    let overflow = (tail.len() + slice.len()).saturating_sub(max_bytes);
+                    if overflow > 0 {
+                        tail.drain(..overflow);
+                    }
+                    tail.extend_from_slice(slice);
+                }
+            }
+        }
+    }
+    tail
+}
+
 fn spawn_stderr_drain(stderr: Option<ChildStderr>) -> JoinHandle<Vec<String>> {
     thread::spawn(move || {
-        let mut tail = VecDeque::with_capacity(MAX_STDERR_LINES);
         let Some(stream) = stderr else {
             return Vec::new();
         };
-        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+        let raw = drain_tail_bytes(stream, MAX_STDERR_BYTES);
+        let text = String::from_utf8_lossy(&raw);
+        let mut tail = VecDeque::with_capacity(MAX_STDERR_LINES);
+        for line in text.lines() {
             if tail.len() >= MAX_STDERR_LINES {
                 tail.pop_front();
             }
-            tail.push_back(sanitize_path_for_log(&line));
+            let safe =
+                vela_core::diagnostics::sanitize_single_line_log(&sanitize_path_for_log(line), 480);
+            tail.push_back(safe);
         }
         tail.into_iter().collect()
     })
+}
+
+fn run_command_output_timeout(cmd: &mut Command, timeout: Duration) -> Option<(Vec<u8>, Vec<u8>)> {
+    configure_hidden(cmd);
+    let mut child = cmd.spawn().ok()?;
+    let stdout_h = child
+        .stdout
+        .take()
+        .map(|s| thread::spawn(move || drain_tail_bytes(s, MAX_STDERR_BYTES)));
+    let stderr_h = child
+        .stderr
+        .take()
+        .map(|s| thread::spawn(move || drain_tail_bytes(s, MAX_STDERR_BYTES)));
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_h.and_then(|h| h.join().ok());
+                let _ = stderr_h.and_then(|h| h.join().ok());
+                return None;
+            }
+        }
+    }
+    let stdout = stdout_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = stderr_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    Some((stdout, stderr))
 }
 
 fn sanitize_path_for_log(raw: &str) -> String {
@@ -570,13 +663,12 @@ pub fn probe_video_info_ex(
     source: &Path,
 ) -> Option<(u32, u32, u32, YuvMetadata)> {
     let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-hide_banner", "-i"])
+    cmd.args(["-nostdin", "-hide_banner", "-i"])
         .arg(source)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    configure_hidden(&mut cmd);
-    let output = cmd.output().ok()?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (_, raw_stderr) = run_command_output_timeout(&mut cmd, PROBE_TIMEOUT)?;
+    let stderr = String::from_utf8_lossy(&raw_stderr);
     let (w, h) = parse_video_dimensions_from_stderr(&stderr)?;
     let yuv = parse_yuv_metadata_from_stderr(&stderr);
     let mut fps = parse_ffmpeg_fps_line(&stderr);
@@ -586,9 +678,8 @@ pub fn probe_video_info_ex(
             pcmd.args(build_ffprobe_fps_args(source))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
-            configure_hidden(&mut pcmd);
-            if let Ok(out) = pcmd.output() {
-                let text = String::from_utf8_lossy(&out.stdout);
+            if let Some((raw_out, _)) = run_command_output_timeout(&mut pcmd, PROBE_TIMEOUT) {
+                let text = String::from_utf8_lossy(&raw_out);
                 fps = text.lines().find_map(parse_fps_rational);
             }
         }
@@ -619,7 +710,7 @@ pub struct FfmpegPipeDecoder {
     active_backend: VideoDecodeBackend,
     received_first_frame: bool,
     frame_index: u64,
-    child: Option<Child>,
+    child: Arc<Mutex<Option<Child>>>,
     stdout: Option<ChildStdout>,
     stderr_thread: Option<JoinHandle<Vec<String>>>,
 }
@@ -670,7 +761,7 @@ impl FfmpegPipeDecoder {
             },
             received_first_frame: false,
             frame_index: 0,
-            child: None,
+            child: Arc::new(Mutex::new(None)),
             stdout: None,
             stderr_thread: None,
         };
@@ -710,12 +801,21 @@ impl FfmpegPipeDecoder {
             backend: "ffmpeg-pipe".to_string(),
             reason: format!("failed spawning ffmpeg: {err}"),
         })?;
-        let stdout = child.stdout.take().ok_or_else(|| MediaError::VideoDecode {
-            backend: "ffmpeg-pipe".to_string(),
-            reason: "ffmpeg stdout pipe unavailable".to_string(),
-        })?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(MediaError::VideoDecode {
+                backend: "ffmpeg-pipe".to_string(),
+                reason: "ffmpeg stdout pipe unavailable".to_string(),
+            });
+        };
         let stderr_thread = spawn_stderr_drain(child.stderr.take());
-        self.child = Some(child);
+        if let Ok(mut slot) = self.child.lock() {
+            *slot = Some(child);
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         self.stdout = Some(stdout);
         self.stderr_thread = Some(stderr_thread);
         self.frame_index = 0;
@@ -725,9 +825,11 @@ impl FfmpegPipeDecoder {
 
     fn kill_child(&mut self) -> Vec<String> {
         self.stdout = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Ok(mut slot) = self.child.lock() {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         self.stderr_thread
             .take()
@@ -786,6 +888,18 @@ impl VideoDecoder for FfmpegPipeDecoder {
         let _ = self.kill_child();
         let try_hw = self.prefer_hwaccel && self.active_backend == VideoDecodeBackend::D3d11va;
         self.spawn_child(try_hw)
+    }
+
+    fn abort_handle(&self) -> Option<ChildAbortHandle> {
+        let child = Arc::clone(&self.child);
+        Some(Arc::new(move || {
+            if let Ok(mut slot) = child.lock() {
+                if let Some(mut c) = slot.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }))
     }
 }
 
@@ -1070,5 +1184,116 @@ mod tests {
         let args = build_ffmpeg_playback_args_ex(vn, 1920, 1080, true, true, 1, false);
         let i_pos = args.iter().position(|a| a == "-i").unwrap();
         assert_eq!(args[i_pos + 1], vn.to_string_lossy());
+    }
+
+    #[test]
+    fn sl_r14_backoff_overflow_probe_timeout_non_utf8_stderr_and_abort() {
+        // 1. Exponential backoff caps cleanly at 10s (R11 debt).
+        assert_eq!(compute_video_retry_backoff(0), Duration::from_millis(500));
+        assert_eq!(compute_video_retry_backoff(1), Duration::from_millis(1000));
+        assert_eq!(compute_video_retry_backoff(4), Duration::from_millis(8000));
+        assert_eq!(
+            compute_video_retry_backoff(5),
+            Duration::from_millis(10_000)
+        );
+        assert_eq!(
+            compute_video_retry_backoff(99),
+            Duration::from_millis(10_000)
+        );
+
+        // 2. Oversized NV12 dimensions rejected before allocation overflow/abort.
+        assert!(nv12_frame_byte_len(16_386, 16_386).is_err());
+        assert!(nv12_frame_byte_len(u32::MAX, u32::MAX).is_err());
+        assert_eq!(nv12_frame_byte_len(321, 181).unwrap(), 320 * 180 * 3 / 2);
+        assert_eq!(nv12_frame_byte_len(1, 1).unwrap(), 6);
+
+        // 3. Non-UTF-8 oversized single-line stderr capped to MAX_STDERR_BYTES without panic.
+        let mut raw_err = vec![0xFFu8; MAX_STDERR_BYTES + 4096];
+        raw_err.extend_from_slice(b"TAIL_OK");
+        let drained = drain_tail_bytes(std::io::Cursor::new(raw_err), MAX_STDERR_BYTES);
+        assert_eq!(drained.len(), MAX_STDERR_BYTES);
+        assert!(drained.ends_with(b"TAIL_OK"));
+
+        // 4. Playback argv always passes -nostdin before -i.
+        let args = build_ffmpeg_playback_args(Path::new("a.mp4"), 320, 180, true, false, 1);
+        assert_eq!(args.first().map(String::as_str), Some("-nostdin"));
+
+        // 5. Missing ffmpeg binary returns Err promptly.
+        assert!(FfmpegPipeDecoder::open_ex(
+            PathBuf::from(r"C:\nonexistent_vela_r14\ffmpeg.exe"),
+            PathBuf::from("clip.mp4"),
+            320,
+            180,
+            30,
+            false,
+            false,
+        )
+        .is_err());
+
+        // 6. Probe timeout kills hanging child cleanly without blocking forever.
+        #[cfg(windows)]
+        {
+            let mut hang = Command::new("powershell");
+            hang.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 5"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let t0 = std::time::Instant::now();
+            assert!(run_command_output_timeout(&mut hang, Duration::from_millis(250)).is_none());
+            assert!(t0.elapsed() < Duration::from_secs(2));
+        }
+
+        // 7. Real ffmpeg pipe decode + clean abort/drop leaves zero stray ffmpeg processes.
+        let dist_ff =
+            Path::new(r"C:\Users\gitth\Desktop\extension\dist\tools\ffmpeg\bin\ffmpeg.exe");
+        if dist_ff.is_file() {
+            let dir = std::env::temp_dir().join(format!("vela_sl_r14_ff_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let sub = dir.join("Hình nền [2026] & 100% 'Test'");
+            std::fs::create_dir_all(&sub).unwrap();
+            let mp4 = sub.join("clip 100% & 'r14'.mp4");
+            let mut gen = Command::new(dist_ff);
+            gen.args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x180:r=25:d=0.4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&mp4)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            configure_hidden(&mut gen);
+            assert!(gen.status().unwrap().success());
+
+            let info = probe_video_info_ex(dist_ff, None, &mp4).expect("probe real mp4");
+            assert_eq!((info.0, info.1), (320, 180));
+            let dec =
+                FfmpegPipeDecoder::open_ex(dist_ff.to_path_buf(), mp4, 320, 180, 25, false, true)
+                    .unwrap();
+            let mut worker = DecodeWorker::spawn(Box::new(dec), 2);
+            let mut got = 0usize;
+            for _ in 0..80 {
+                if let Some(f) = worker.pop_frame() {
+                    assert_eq!((f.width, f.height), (320, 180));
+                    got += 1;
+                    if got >= 3 {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            let stop_t0 = std::time::Instant::now();
+            worker.stop();
+            assert!(stop_t0.elapsed() < Duration::from_secs(2));
+            assert!(got >= 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -125,14 +125,15 @@ fn show_runtime_addons_card(ui: &mut egui::Ui, state: &mut UiState, palette: Pal
         ui.add_space(4.0);
         ui.colored_label(palette.text_muted, state.catalog.t("addons.runtime_hint"));
         ui.add_space(8.0);
+        let mut auto_setup = state.settings.auto_setup_addons;
         if ui
             .checkbox(
-                &mut state.settings.auto_setup_addons,
+                &mut auto_setup,
                 state.catalog.t("settings.storage.auto_setup_addons"),
             )
             .changed()
         {
-            state.save_settings();
+            state.set_auto_setup_addons(auto_setup);
         }
 
         // Only show the blue progress bar while a background addon transfer is actively running.

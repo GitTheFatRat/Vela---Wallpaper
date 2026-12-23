@@ -1,6 +1,10 @@
 use std::path::Path;
 
-use thiserror::Error;
+#[allow(unused_imports)]
+pub use vela_core::hotkeys::{
+    format_hotkey, parse_hotkey, HotkeyBinding, HotkeyError, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+    MOD_WIN,
+};
 use vela_core::ipc::IpcRequest;
 
 pub const STARTUP_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -62,103 +66,6 @@ pub fn tray_action_to_ipc(action: TrayAction, paused: bool, muted: bool) -> Opti
         TrayAction::OpenUi => None,
         TrayAction::RestoreWindowsWallpaper => Some(IpcRequest::RestoreDefaultWallpaper),
         TrayAction::Quit => Some(IpcRequest::Shutdown),
-    }
-}
-
-pub const MOD_ALT: u32 = 0x0001;
-pub const MOD_CONTROL: u32 = 0x0002;
-pub const MOD_SHIFT: u32 = 0x0004;
-pub const MOD_WIN: u32 = 0x0008;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HotkeyBinding {
-    pub modifiers: u32,
-    pub virtual_key: u32,
-}
-
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum HotkeyError {
-    #[error("duplicate modifier '{0}' in hotkey")]
-    DuplicateModifier(String),
-    #[error("unsupported key or token '{0}' in hotkey")]
-    UnsupportedToken(String),
-    #[error("hotkey must specify exactly one primary key")]
-    MissingOrDuplicateKey,
-}
-
-/// Parses a hotkey string such as `"Ctrl+Alt+P"`. Empty/whitespace returns `Ok(None)` (disabled).
-pub fn parse_hotkey(raw: &str) -> Result<Option<HotkeyBinding>, HotkeyError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-
-    let mut modifiers = 0u32;
-    let mut virtual_key: Option<u32> = None;
-
-    for token in trimmed.split('+').map(str::trim) {
-        if token.is_empty() {
-            return Err(HotkeyError::UnsupportedToken(raw.to_string()));
-        }
-        let lower = token.to_ascii_lowercase();
-        let mod_flag = match lower.as_str() {
-            "ctrl" | "control" => Some(MOD_CONTROL),
-            "alt" => Some(MOD_ALT),
-            "shift" => Some(MOD_SHIFT),
-            "win" | "super" | "meta" => Some(MOD_WIN),
-            _ => None,
-        };
-
-        if let Some(flag) = mod_flag {
-            if (modifiers & flag) != 0 {
-                return Err(HotkeyError::DuplicateModifier(token.to_string()));
-            }
-            modifiers |= flag;
-            continue;
-        }
-
-        if virtual_key.is_some() {
-            return Err(HotkeyError::MissingOrDuplicateKey);
-        }
-        virtual_key = Some(parse_virtual_key(&lower)?);
-    }
-
-    let Some(vk) = virtual_key else {
-        return Err(HotkeyError::MissingOrDuplicateKey);
-    };
-
-    Ok(Some(HotkeyBinding {
-        modifiers,
-        virtual_key: vk,
-    }))
-}
-
-fn parse_virtual_key(lower: &str) -> Result<u32, HotkeyError> {
-    if lower.len() == 1 {
-        let ch = lower.as_bytes()[0];
-        if ch.is_ascii_alphabetic() {
-            return Ok(u32::from(ch.to_ascii_uppercase()));
-        }
-        if ch.is_ascii_digit() {
-            return Ok(u32::from(ch));
-        }
-    }
-
-    if let Some(rest) = lower.strip_prefix('f') {
-        if let Ok(n) = rest.parse::<u32>() {
-            if (1..=12).contains(&n) {
-                return Ok(0x70 + (n - 1));
-            }
-        }
-    }
-
-    match lower {
-        "space" => Ok(0x20),
-        "left" => Ok(0x25),
-        "up" => Ok(0x26),
-        "right" => Ok(0x27),
-        "down" => Ok(0x28),
-        _ => Err(HotkeyError::UnsupportedToken(lower.to_string())),
     }
 }
 
@@ -264,6 +171,20 @@ mod tests {
         assert!(
             cmd.starts_with('"'),
             "expected metacharacter path without spaces to be quoted, got: {cmd}"
+        );
+        let vn = Path::new(r"C:\Hình nền [2026]\Vela & 100% test\Vela.exe");
+        assert_eq!(
+            build_startup_command(vn, false),
+            r#""C:\Hình nền [2026]\Vela & 100% test\Vela.exe""#
+        );
+        assert_eq!(
+            build_startup_command(vn, true),
+            r#""C:\Hình nền [2026]\Vela & 100% test\Vela.exe" --portable"#
+        );
+        let quoted_in = Path::new("C:\\Bad\"Name\\Vela.exe");
+        assert_eq!(
+            build_startup_command(quoted_in, false),
+            r#""C:\BadName\Vela.exe""#
         );
     }
 }

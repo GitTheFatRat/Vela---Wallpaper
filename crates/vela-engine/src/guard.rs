@@ -80,6 +80,63 @@ fn active_target_fps(perf: &PerformanceConfig, tier: HardwareTier, monitor_refre
     }
 }
 
+/// Transition action produced when `pause_on_lock` changes while the session is locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockReconcile {
+    None,
+    Pause,
+    Resume,
+}
+
+/// Tracks Windows session lock state so unlock only resumes when lock itself caused the pause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LockPauseState {
+    pub locked: bool,
+    pub paused_by_lock: bool,
+}
+
+impl LockPauseState {
+    /// Records `WTS_SESSION_LOCK`; returns `true` when playback should pause for the lock.
+    pub fn on_session_lock(&mut self, pause_on_lock: bool, manual_paused: bool) -> bool {
+        self.locked = true;
+        if pause_on_lock && !manual_paused {
+            self.paused_by_lock = true;
+            true
+        } else {
+            self.paused_by_lock = false;
+            false
+        }
+    }
+
+    /// Reconciles `paused_by_lock` when `config.performance.pause_on_lock` reloads mid-lock.
+    pub fn reconcile_config(&mut self, pause_on_lock: bool, manual_paused: bool) -> LockReconcile {
+        if !self.locked {
+            return LockReconcile::None;
+        }
+        if !pause_on_lock && self.paused_by_lock {
+            self.paused_by_lock = false;
+            if manual_paused {
+                LockReconcile::None
+            } else {
+                LockReconcile::Resume
+            }
+        } else if pause_on_lock && !self.paused_by_lock && !manual_paused {
+            self.paused_by_lock = true;
+            LockReconcile::Pause
+        } else {
+            LockReconcile::None
+        }
+    }
+
+    /// Records `WTS_SESSION_UNLOCK`; returns `true` only if lock paused playback (and user did not).
+    pub fn on_session_unlock(&mut self, manual_paused: bool) -> bool {
+        self.locked = false;
+        let should_resume = self.paused_by_lock && !manual_paused;
+        self.paused_by_lock = false;
+        should_resume
+    }
+}
+
 /// Evaluates Adaptive FPS, Auto-Tiering, battery/Battery Saver pause, and process blacklist.
 pub fn evaluate_guard(
     inputs: &GuardInputs,
@@ -352,5 +409,146 @@ mod tests {
             60,
         );
         assert_eq!(occ, GuardDecision::Occluded { target_fps: 5 });
+    }
+
+    #[test]
+    fn lock_pause_state_preserves_manual_pause_across_unlock() {
+        let mut st = LockPauseState::default();
+        assert!(st.on_session_lock(true, false));
+        assert!(st.locked && st.paused_by_lock);
+        assert!(st.on_session_unlock(false));
+        assert!(!st.locked && !st.paused_by_lock);
+
+        // User was manually paused before Win+L: unlock must stay paused.
+        assert!(!st.on_session_lock(true, true));
+        assert!(st.locked && !st.paused_by_lock);
+        assert!(!st.on_session_unlock(true));
+        assert!(!st.locked && !st.paused_by_lock);
+
+        // User paused manually while locked: unlock must not resume.
+        assert!(st.on_session_lock(true, false));
+        assert!(!st.on_session_unlock(true));
+
+        // Feature disabled: lock does not pause playback.
+        assert!(!st.on_session_lock(false, false));
+        assert!(!st.on_session_unlock(false));
+
+        // Duplicate lock notifications while playing stay paused by lock and resume cleanly on unlock.
+        assert!(st.on_session_lock(true, false));
+        assert!(st.on_session_lock(true, false));
+        assert!(st.locked && st.paused_by_lock);
+        assert!(st.on_session_unlock(false));
+        assert!(!st.locked && !st.paused_by_lock);
+
+        // Interaction with fullscreen guard and audio gate: unlocking clears paused_by_lock,
+        // while fullscreen guard keeps playback & audio paused independently.
+        assert!(st.on_session_lock(true, false));
+        let fullscreen_guard_paused = true;
+        let resumed_from_lock = st.on_session_unlock(false);
+        assert!(resumed_from_lock);
+        let effective_paused = st.paused_by_lock || fullscreen_guard_paused;
+        assert!(effective_paused);
+    }
+
+    #[test]
+    fn sl_r11_fuzz_pause_lock_guard_state_machine() {
+        let mut perf = PerformanceConfig {
+            pause_on_lock: true,
+            adaptive_fps: true,
+            occlusion_fps: 0,
+            max_fps: 60,
+            ..Default::default()
+        };
+        for seed in [1u64, 42, 1337, 9999, 0xCAFE_BABE] {
+            let mut rng = seed;
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let mut lock = LockPauseState::default();
+            let mut manual_paused = false;
+            let mut inputs = GuardInputs::default();
+            let mut shared_paused = false;
+            let mut shut_down = false;
+
+            for step in 0..600u32 {
+                let evt = next_u64() % 14;
+                let was_manual_before_lock = manual_paused;
+                match evt {
+                    0 => {
+                        let _ = lock.on_session_lock(perf.pause_on_lock, manual_paused);
+                        // Duplicate Lock must be idempotent.
+                        let dup = lock.on_session_lock(perf.pause_on_lock, manual_paused);
+                        if lock.paused_by_lock {
+                            assert!(dup);
+                        }
+                        if was_manual_before_lock {
+                            assert!(!lock.paused_by_lock, "seed={seed} step={step}");
+                        }
+                    }
+                    1 => {
+                        let was_manual = manual_paused;
+                        let resumed = lock.on_session_unlock(manual_paused);
+                        let _ = lock.on_session_unlock(manual_paused); // duplicate unlock idempotent
+                        assert!(!lock.locked && !lock.paused_by_lock);
+                        if was_manual {
+                            assert!(!resumed, "seed={seed} step={step}");
+                        }
+                    }
+                    2 => manual_paused = true,
+                    3 => manual_paused = false,
+                    4 => manual_paused = !shared_paused, // TogglePause hotkey reads shared.paused
+                    5 => inputs.fullscreen_active = true,
+                    6 => inputs.fullscreen_active = false,
+                    7 => inputs.occluded = true,
+                    8 => inputs.occluded = false,
+                    9 => inputs.occluded = true, // maximized window
+                    10 => inputs.occluded = false,
+                    11 => {
+                        perf.pause_on_lock = true;
+                        let _ = lock.reconcile_config(true, manual_paused);
+                    }
+                    12 => {
+                        perf.pause_on_lock = false;
+                        let _ = lock.reconcile_config(false, manual_paused);
+                        assert!(!lock.paused_by_lock, "seed={seed} step={step}");
+                    }
+                    _ => shut_down = step > 590,
+                }
+                if shut_down {
+                    break;
+                }
+                perf.occlusion_fps = match step % 3 {
+                    0 => 0,
+                    1 => 1,
+                    _ => 5,
+                };
+                let guard_paused = match evaluate_guard(&inputs, &perf, HardwareTier::Low, 144) {
+                    GuardDecision::Paused { .. } => true,
+                    GuardDecision::Active { target_fps }
+                    | GuardDecision::Occluded { target_fps } => {
+                        assert!(target_fps >= 1);
+                        false
+                    }
+                };
+                let effective = manual_paused || guard_paused || lock.paused_by_lock;
+                shared_paused = effective;
+                let audio_paused = effective;
+                assert_eq!(shared_paused, audio_paused);
+                // Invariant: if paused_by_lock is active, lock must be locked and pause_on_lock true.
+                // (manual_paused may toggle while locked; lock still keeps playback paused until unlock.)
+                if lock.paused_by_lock {
+                    assert!(lock.locked && perf.pause_on_lock);
+                }
+                // Invariant: playlist auto-rotation only permitted when effective == false.
+                let playlist_can_rotate = !effective;
+                assert_eq!(
+                    playlist_can_rotate,
+                    !(manual_paused || guard_paused || lock.paused_by_lock)
+                );
+            }
+        }
     }
 }

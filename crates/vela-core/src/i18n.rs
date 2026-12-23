@@ -69,19 +69,39 @@ impl Catalog {
         key
     }
 
-    /// Looks up `key` and replaces `{name}` placeholders using `args`.
+    /// Looks up `key` and replaces `{name}` placeholders in a single pass using `args`.
     pub fn t_args(&self, key: &str, args: &[(&str, &str)]) -> String {
-        let mut rendered = self.t(key).to_string();
-        for (name, value) in args {
-            let token = format!("{{{name}}}");
-            rendered = rendered.replace(&token, value);
-        }
-        rendered
+        render_placeholders(self.t(key), args)
     }
 }
 
+fn render_placeholders(template: &str, args: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            out.push('{');
+            rest = after_open;
+            continue;
+        };
+        let name = &after_open[..close];
+        if let Some((_, value)) = args.iter().find(|(k, _)| *k == name) {
+            out.push_str(value);
+        } else {
+            out.push('{');
+            out.push_str(name);
+            out.push('}');
+        }
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn parse_locale_toml(raw: &str) -> Result<BTreeMap<String, String>, VelaError> {
-    toml::from_str(raw).map_err(|source| VelaError::LocaleParse {
+    toml::from_str(crate::config::strip_utf8_bom(raw)).map_err(|source| VelaError::LocaleParse {
         source: Box::new(source),
     })
 }
@@ -121,5 +141,68 @@ mod tests {
             &[("backend", "DX12"), ("fallback", "Vulkan")],
         );
         assert_eq!(msg, "Failed to initialize DX12. Switched to Vulkan.");
+    }
+
+    #[test]
+    fn sl_r19_locale_bom_single_pass_t_args_and_parity() {
+        let bom_raw = "\u{FEFF}\"nav.library\" = \"Thu vien BOM\"";
+        let cat = Catalog::from_toml_str(Language::Vi, bom_raw).unwrap();
+        assert_eq!(cat.t("nav.library"), "Thu vien BOM");
+        assert_eq!(cat.t("tray.quit"), "Quit");
+        assert_eq!(cat.t("missing.raw.key"), "missing.raw.key");
+
+        // Single-pass substitution must not re-expand placeholder tokens inside user values.
+        let injected = cat.t_args(
+            "error.backend_init_failed",
+            &[("backend", "{fallback}"), ("fallback", "Warp")],
+        );
+        assert_eq!(
+            injected,
+            "Failed to initialize {fallback}. Switched to Warp."
+        );
+        assert_eq!(
+            render_placeholders("a={x} b={unknown} c={", &[("x", "1")]),
+            "a=1 b={unknown} c={"
+        );
+
+        let en = Catalog::load_default(Language::En).unwrap();
+        let vi = Catalog::load_default(Language::Vi).unwrap();
+        let extract_ph = |s: &str| -> BTreeSet<String> {
+            let mut set = BTreeSet::new();
+            let mut rest = s;
+            while let Some(open) = rest.find('{') {
+                let after = &rest[open + 1..];
+                let Some(close) = after.find('}') else { break };
+                let name = &after[..close];
+                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    set.insert(name.to_string());
+                }
+                rest = &after[close + 1..];
+            }
+            set
+        };
+        for (k, ev) in &en.entries {
+            let vv = vi.entries.get(k).expect("missing vi key");
+            assert!(!ev.contains('!') && !vv.contains('!'), "bang in {k}");
+            assert_eq!(
+                extract_ph(ev),
+                extract_ph(vv),
+                "placeholder mismatch in {k}"
+            );
+        }
+
+        // R18 carryover verification: Windows reserved device names and dirty update repo slugs.
+        for reserved in ["CON", "PRN", "AUX", "NUL", "COM1", "LPT1", "NUL.txt"] {
+            assert!(
+                crate::package::validate_relative_asset_path(reserved).is_err(),
+                "reserved name must fail: {reserved}"
+            );
+        }
+        for bad_repo in ["../a", "a/b?x=1", "a b/c", "https://github.com/a/b"] {
+            assert!(
+                crate::addons::validate_github_repo_slug(bad_repo).is_err(),
+                "dirty update_repo must fail: {bad_repo}"
+            );
+        }
     }
 }

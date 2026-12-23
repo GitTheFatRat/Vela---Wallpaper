@@ -89,6 +89,9 @@ fn qa_r3_library_stress_550_entries_load_save_filter_and_edge_strings() {
             sharpness: 0.0,
             fit_mode: FitMode::Fill,
             default_fps: 60,
+            width: None,
+            height: None,
+            file_size_bytes: None,
             missing: false,
         });
     }
@@ -281,6 +284,9 @@ fn qa_r3_bug_021_library_upsert_does_not_dedup_or_strip_blank_tags() {
         sharpness: 0.0,
         fit_mode: FitMode::Fill,
         default_fps: 60,
+        width: None,
+        height: None,
+        file_size_bytes: None,
         missing: false,
     });
     let tags = &lib.get("t1").expect("entry").tags;

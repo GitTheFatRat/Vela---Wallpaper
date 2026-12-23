@@ -1,4 +1,6 @@
 #[allow(dead_code)]
+pub mod audio;
+#[allow(dead_code)]
 pub mod d3d11_mf;
 #[allow(dead_code)]
 pub mod pipe;

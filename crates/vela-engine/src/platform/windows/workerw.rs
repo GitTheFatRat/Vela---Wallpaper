@@ -7,18 +7,21 @@ use crate::platform::desktop::{
     DesktopError, DesktopTarget, MonitorInfo, Rect, TopLevelSnapshot,
 };
 
+/// Reads local `(minute_of_day, weekday_sun0)` from a single clock snapshot.
 #[cfg(windows)]
-pub fn local_minute_of_day() -> u16 {
-    imp::local_minute_of_day()
+pub fn local_clock_minute_and_weekday() -> (u16, u8) {
+    imp::local_clock_minute_and_weekday()
 }
 
 #[cfg(not(windows))]
-pub fn local_minute_of_day() -> u16 {
+pub fn local_clock_minute_and_weekday() -> (u16, u8) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    ((secs / 60) % 1440) as u16
+    let minute = ((secs / 60) % 1440) as u16;
+    let weekday = (((secs / 86_400) + 4) % 7) as u8;
+    (minute, weekday)
 }
 
 #[cfg(windows)]
@@ -249,7 +252,7 @@ mod imp {
         1
     }
 
-    pub fn local_minute_of_day() -> u16 {
+    pub fn local_clock_minute_and_weekday() -> (u16, u8) {
         use windows_sys::Win32::Foundation::SYSTEMTIME;
         use windows_sys::Win32::System::SystemInformation::GetLocalTime;
         // SAFETY: `SYSTEMTIME` is a plain Win32 POD struct populated by `GetLocalTime`.
@@ -259,7 +262,9 @@ mod imp {
             GetLocalTime(&mut st);
             st
         };
-        st.wHour.saturating_mul(60).saturating_add(st.wMinute) % 1440
+        let minute = st.wHour.saturating_mul(60).saturating_add(st.wMinute) % 1440;
+        let weekday = (st.wDayOfWeek as u8).min(6);
+        (minute, weekday)
     }
 
     pub fn primary_monitor_refresh_hz() -> u32 {

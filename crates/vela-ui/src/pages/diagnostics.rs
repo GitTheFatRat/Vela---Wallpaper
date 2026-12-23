@@ -105,22 +105,33 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
     }
 
     ui.separator();
-    let updates_enabled = crate::state::RELEASE_REPO_URL.is_some();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(state.catalog.t("diagnostics.update_repo"));
+        ui.add(egui::TextEdit::singleline(&mut state.update_repo_draft).desired_width(220.0));
+        if ui
+            .button(state.catalog.t("diagnostics.save_repo"))
+            .clicked()
+        {
+            let _ = state.save_update_repo();
+        }
+    });
+    let updates_enabled = state.configured_update_repo().is_some();
+    let mut check_updates = state.config.general.check_updates;
     if ui
         .add_enabled(
             updates_enabled,
             egui::Checkbox::new(
-                &mut state.config.general.check_updates,
+                &mut check_updates,
                 state.catalog.t("diagnostics.check_updates_toggle"),
             ),
         )
         .changed()
     {
-        state.save_settings();
+        state.set_check_updates(check_updates);
     }
     if ui
         .add_enabled(
-            updates_enabled,
+            updates_enabled && !state.update_check_running,
             egui::Button::new(
                 state
                     .catalog
@@ -133,6 +144,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
     }
     if !updates_enabled {
         ui.small(state.catalog.t("diagnostics.updates_unconfigured"));
+    } else if let Some(ref msg) = state.update_check_message {
+        let color = if state.update_check_is_error {
+            crate::theme::Palette::for_mode(state.theme).danger
+        } else {
+            ui.visuals().text_color()
+        };
+        ui.colored_label(color, msg);
     }
 }
 

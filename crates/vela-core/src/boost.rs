@@ -360,6 +360,8 @@ pub fn build_optimize_output_path(
     let stem: String = raw_stem
         .chars()
         .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .map(|c| if c == '%' { '_' } else { c })
+        .take(100)
         .collect();
     let clean = if stem.trim().is_empty() {
         "wallpaper"
@@ -367,7 +369,10 @@ pub fn build_optimize_output_path(
         stem.trim()
     };
     let candidate = output_dir.join(format!("{clean}_{}.mp4", preset.tag()));
-    if candidate == source {
+    if candidate
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&source.to_string_lossy())
+    {
         output_dir.join(format!("{clean}_{}_copy.mp4", preset.tag()))
     } else {
         candidate
@@ -1127,5 +1132,23 @@ mod tests {
             (1920, 1080)
         )
         .is_err());
+    }
+
+    #[test]
+    fn optimize_output_path_sanitizes_percent_and_caps_long_names() {
+        let out_dir = Path::new(r"C:\Users\Test\cache\optimized");
+        let pct_src = Path::new(r"C:\Users\Test\clip 100%_%04d & test.mp4");
+        let pct_out = build_optimize_output_path(pct_src, out_dir, OptimizePreset::MatchDisplay30);
+        let pct_name = pct_out.file_name().unwrap().to_string_lossy();
+        assert!(!pct_name.contains('%'), "unexpected % in {pct_name}");
+        assert!(pct_name.ends_with(&format!("_{}.mp4", OptimizePreset::MatchDisplay30.tag())));
+
+        let long_stem = "a".repeat(160);
+        let long_src = PathBuf::from(format!(r"C:\Users\Test\{long_stem}.mp4"));
+        let long_out =
+            build_optimize_output_path(&long_src, out_dir, OptimizePreset::MatchDisplay60);
+        let long_name = long_out.file_name().unwrap().to_string_lossy();
+        let expected_suffix = format!("_{}.mp4", OptimizePreset::MatchDisplay60.tag());
+        assert_eq!(long_name.chars().count(), 100 + expected_suffix.len());
     }
 }

@@ -30,10 +30,10 @@ mod imp {
     }
 
     pub fn register_hotkey(hwnd: usize, id: i32, binding: HotkeyBinding) -> Result<(), String> {
-        // SAFETY: Registers a hotkey bound to a caller-owned HWND.
+        let win32_mods = vela_core::hotkeys::win32_register_modifiers(binding.modifiers);
+        // SAFETY: Registers a hotkey bound to a caller-owned HWND with `MOD_NOREPEAT`.
         #[allow(unsafe_code)]
-        let ok =
-            unsafe { RegisterHotKey(hwnd as HWND, id, binding.modifiers, binding.virtual_key) };
+        let ok = unsafe { RegisterHotKey(hwnd as HWND, id, win32_mods, binding.virtual_key) };
         if ok == 0 {
             // SAFETY: Reads error immediately after failed Win32 call.
             #[allow(unsafe_code)]

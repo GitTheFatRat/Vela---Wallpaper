@@ -21,22 +21,48 @@ const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const REATTACH_RETRY_INTERVAL: Duration = Duration::from_millis(350);
 
 /// Parses an optional `--seconds N` CLI argument (`N >= 1`).
+#[cfg(test)]
 pub fn parse_poc_seconds(args: &[String]) -> Result<Option<u64>, String> {
     parse_positive_u64_flag(args, "--seconds")
 }
 
 /// Parses an optional `--reattach-after N` CLI debug argument (`N >= 1`).
+#[cfg(test)]
 pub fn parse_reattach_after(args: &[String]) -> Result<Option<u64>, String> {
     parse_positive_u64_flag(args, "--reattach-after")
 }
 
+#[cfg(test)]
 fn parse_positive_u64_flag(args: &[String], flag: &str) -> Result<Option<u64>, String> {
-    let Some(pos) = args.iter().position(|arg| arg == flag) else {
+    let prefix = format!("{flag}=");
+    let mut found: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        let raw = if arg == flag {
+            let next = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value after {flag}"))?;
+            i += 2;
+            next.clone()
+        } else if let Some(val) = arg.strip_prefix(&prefix) {
+            if val.is_empty() {
+                return Err(format!("missing value after {flag}"));
+            }
+            i += 1;
+            val.to_string()
+        } else {
+            i += 1;
+            continue;
+        };
+        if found.is_some() {
+            return Err(format!("duplicate flag {flag}"));
+        }
+        found = Some(raw);
+    }
+    let Some(raw) = found else {
         return Ok(None);
     };
-    let raw = args
-        .get(pos + 1)
-        .ok_or_else(|| format!("missing value after {flag}"))?;
     let parsed: u64 = raw
         .parse()
         .map_err(|_| format!("invalid {flag} value '{raw}': expected positive integer"))?;

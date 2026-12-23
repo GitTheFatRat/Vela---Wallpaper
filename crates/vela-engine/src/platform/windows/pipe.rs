@@ -28,8 +28,7 @@ mod imp {
         CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
-        PIPE_ACCESS_DUPLEX,
+        CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, PIPE_READMODE_BYTE,
@@ -42,7 +41,9 @@ mod imp {
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const PIPE_BUF_SIZE: u32 = 64 * 1024;
-    const PIPE_MAX_INSTANCES: u32 = 8;
+    // Allow headroom above `MAX_CONCURRENT_CLIENTS` (8) so the listener can still accept and
+    // reply `server_busy` immediately instead of failing `CreateNamedPipeW` with ERROR_PIPE_BUSY.
+    const PIPE_MAX_INSTANCES: u32 = 12;
     const DEFAULT_TIMEOUT_MS: u32 = 2_000;
     const ERROR_ALREADY_EXISTS: u32 = 183;
 
@@ -164,6 +165,10 @@ mod imp {
         /// Waits up to `timeout` for at least 1 byte to arrive on the pipe (prevents slow/hung clients).
         pub fn wait_readable(&self, timeout: std::time::Duration) -> io::Result<()> {
             let deadline = std::time::Instant::now() + timeout;
+            self.wait_readable_until(deadline)
+        }
+
+        fn wait_readable_until(&self, deadline: std::time::Instant) -> io::Result<()> {
             loop {
                 let mut avail: u32 = 0;
                 // SAFETY: `self.handle` is live; `avail` is valid stack storage.
@@ -193,7 +198,45 @@ mod imp {
                         "named pipe read timed out",
                     ));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        /// Reads one IPC frame while enforcing `timeout` across both the 4-byte header and full body.
+        pub fn read_frame_timeout<T: serde::de::DeserializeOwned>(
+            &mut self,
+            timeout: std::time::Duration,
+        ) -> Result<T, vela_core::error::VelaError> {
+            let deadline = std::time::Instant::now() + timeout;
+            let mut reader = DeadlinePipeReader {
+                pipe: self,
+                deadline,
+            };
+            vela_core::ipc::read_frame(&mut reader)
+        }
+
+        /// Waits briefly for the peer to close after writing a reply so `DisconnectNamedPipe`
+        /// does not discard unread data, without blocking forever on uncooperative clients.
+        pub fn wait_peer_close(&self, timeout: std::time::Duration) {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let mut avail: u32 = 0;
+                // SAFETY: `self.handle` is live; `avail` is valid stack storage.
+                #[allow(unsafe_code)]
+                let ok = unsafe {
+                    PeekNamedPipe(
+                        self.handle as HANDLE,
+                        null_mut(),
+                        0,
+                        null_mut(),
+                        &mut avail,
+                        null_mut(),
+                    )
+                };
+                if ok == 0 || std::time::Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
 
@@ -281,16 +324,22 @@ mod imp {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            // SAFETY: `self.handle` is a valid pipe handle owned by `self`.
-            #[allow(unsafe_code)]
-            let ok = unsafe { FlushFileBuffers(self.handle as HANDLE) };
-            if ok == 0 {
-                // SAFETY: Queries last error immediately after failed `FlushFileBuffers`.
-                #[allow(unsafe_code)]
-                let code = unsafe { GetLastError() };
-                return Err(io::Error::from_raw_os_error(code as i32));
-            }
+            // Win32 `FlushFileBuffers` on a `PIPE_WAIT` named pipe blocks indefinitely until the
+            // peer reads all buffered bytes; `WriteFile` already commits into the kernel pipe
+            // buffer, and servers call `wait_peer_close` with a bounded timeout before Drop.
             Ok(())
+        }
+    }
+
+    struct DeadlinePipeReader<'a> {
+        pipe: &'a mut NamedPipeHandle,
+        deadline: std::time::Instant,
+    }
+
+    impl Read for DeadlinePipeReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.pipe.wait_readable_until(self.deadline)?;
+            self.pipe.read(buf)
         }
     }
 
@@ -339,6 +388,7 @@ mod tests {
             let req: IpcRequest = read_frame(&mut server).unwrap();
             assert_eq!(req, IpcRequest::Ping);
             write_frame(&mut server, &IpcResponse::Pong).unwrap();
+            server.wait_peer_close(std::time::Duration::from_millis(200));
         });
 
         let mut client = NamedPipeHandle::connect_client(&client_name).unwrap();

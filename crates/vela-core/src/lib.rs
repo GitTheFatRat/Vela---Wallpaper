@@ -5,6 +5,7 @@ pub mod boost;
 pub mod config;
 pub mod diagnostics;
 pub mod error;
+pub mod hotkeys;
 pub mod i18n;
 pub mod ipc;
 pub mod library;

@@ -8,6 +8,23 @@ pub struct Rect {
     pub height: i32,
 }
 
+/// Returns true for Windows shell/desktop/overlay classes that should not pause wallpaper
+/// or force `opaque_when_maximized` on the taskbar.
+pub fn is_shell_overlay_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "ForegroundStaging"
+            | "MultitaskingViewFrame"
+            | "NotifyIconOverflowWindow"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorInfo {
     pub device_name: String,
@@ -229,15 +246,16 @@ pub fn map_screen_rect_to_client(monitor_rect: Rect, client_origin_screen: (i32,
     }
 }
 
-/// Computes the combined bounding rectangle covering all connected monitors.
+/// Computes the combined bounding rectangle covering all active (`width > 0 && height > 0`) monitors.
 pub fn compute_virtual_span_rect(monitors: &[MonitorInfo]) -> Option<Rect> {
-    let first = monitors.first()?;
+    let mut iter = monitors.iter().filter(|m| m.width > 0 && m.height > 0);
+    let first = iter.next()?;
     let mut min_x = first.x;
     let mut min_y = first.y;
     let mut max_right = first.x.saturating_add(first.width);
     let mut max_bottom = first.y.saturating_add(first.height);
 
-    for monitor in &monitors[1..] {
+    for monitor in iter {
         min_x = min_x.min(monitor.x);
         min_y = min_y.min(monitor.y);
         max_right = max_right.max(monitor.x.saturating_add(monitor.width));
@@ -318,11 +336,17 @@ pub fn plan_monitor_sync(
                 .iter()
                 .any(|(name, w, h)| name == &unique_name && *w == width && *h == height);
 
+            let dpi_scale = if monitor.dpi_scale.is_finite() {
+                monitor.dpi_scale.clamp(0.5, 4.0)
+            } else {
+                1.0
+            };
+
             MonitorSyncPlan {
                 monitor_name: unique_name,
                 screen_rect,
                 client_rect,
-                dpi_scale: monitor.dpi_scale,
+                dpi_scale,
                 needs_reconfigure,
             }
         })
@@ -741,5 +765,117 @@ mod tests {
         );
         assert_eq!(plans[0].monitor_name, "MONITOR#0");
         assert!(!plans[0].needs_reconfigure);
+    }
+
+    #[test]
+    fn sl_r17_multimon_negative_mixed_dpi_hotplug_and_overflow() {
+        let mk =
+            |name: &str, x: i32, y: i32, w: i32, h: i32, primary: bool, dpi: f32| MonitorInfo {
+                device_name: name.to_string(),
+                x,
+                y,
+                width: w,
+                height: h,
+                work_rect: Rect {
+                    x,
+                    y,
+                    width: w,
+                    height: h.saturating_sub(40),
+                },
+                is_primary: primary,
+                dpi_scale: dpi,
+            };
+
+        // 0 monitors (headless / RDP disconnected) and dead 0x0 monitor filtered cleanly.
+        assert_eq!(compute_virtual_span_rect(&[]), None);
+        assert!(plan_monitor_sync(&[], (0, 0), &[]).is_empty());
+        let with_dead = vec![
+            mk("DEAD", -9999, -9999, 0, 0, false, 1.0),
+            mk("LIVE", 0, 0, 1920, 1080, true, 1.25),
+        ];
+        assert_eq!(
+            compute_virtual_span_rect(&with_dead),
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
+        );
+
+        // Negative left/top secondary, portrait 9:16 + ultrawide 3440x1440, mixed DPI & dirty DPI.
+        let layout = vec![
+            mk("UW", 0, 0, 3440, 1440, true, 1.5),
+            mk("PORT", -1080, -480, 1080, 1920, false, 1.0),
+            mk("TOP", -2560, -1440, 2560, 1440, false, 2.0),
+            mk("DIRTY_NAN", 3440, 0, 1920, 1080, false, f32::NAN),
+            mk("DIRTY_ZERO", 5360, 0, 1920, 1080, false, 0.0),
+            mk("DIRTY_HI", 7280, 0, 1920, 1080, false, 99.0),
+        ];
+        let span = compute_virtual_span_rect(&layout).unwrap();
+        assert_eq!(span.x, -2560);
+        assert_eq!(span.y, -1440);
+        assert_eq!(span.width, 9200 - (-2560));
+        let plans = plan_monitor_sync(&layout, (-2560, -1440), &[]);
+        assert_eq!(plans.len(), 6);
+        assert_eq!(plans[2].client_rect.x, 0);
+        assert_eq!(plans[2].client_rect.y, 0);
+        assert_eq!(plans[0].client_rect.x, 2560);
+        assert_eq!(plans[0].client_rect.y, 1440);
+        assert_eq!(plans[3].dpi_scale, 1.0);
+        assert_eq!(plans[4].dpi_scale, 0.5);
+        assert_eq!(plans[5].dpi_scale, 4.0);
+
+        // Overflow i32 coordinates must saturate without panicking.
+        let extreme = vec![
+            mk("MAX", i32::MAX - 10, i32::MAX - 10, 2000, 2000, true, 1.0),
+            mk("MIN", i32::MIN + 10, i32::MIN + 10, 1920, 1080, false, 1.25),
+        ];
+        assert!(compute_virtual_span_rect(&extreme).is_some());
+        assert_eq!(
+            plan_monitor_sync(&extreme, (i32::MIN, i32::MIN), &[]).len(),
+            2
+        );
+
+        // Hotplug cycle: attach mon2 -> swap primary -> unplug mon2 -> reattach with new handle/name.
+        let step1 = vec![
+            mk("DISP1", 0, 0, 1920, 1080, true, 1.0),
+            mk("DISP2", 1920, 0, 2560, 1440, false, 1.25),
+        ];
+        let p1 = plan_monitor_sync(&step1, (0, 0), &[]);
+        assert_eq!(p1.len(), 2);
+        let sizes1: Vec<(String, u32, u32)> = p1
+            .iter()
+            .map(|p| {
+                (
+                    p.monitor_name.clone(),
+                    p.client_rect.width as u32,
+                    p.client_rect.height as u32,
+                )
+            })
+            .collect();
+
+        let step2_swap = vec![
+            mk("DISP2", 0, 0, 2560, 1440, true, 1.25),
+            mk("DISP1", -1920, 0, 1920, 1080, false, 1.0),
+        ];
+        let p2 = plan_monitor_sync(&step2_swap, (-1920, 0), &sizes1);
+        assert!(!p2[0].needs_reconfigure && !p2[1].needs_reconfigure);
+        assert_eq!(p2[0].client_rect.x, 1920);
+        assert_eq!(p2[1].client_rect.x, 0);
+
+        let step3_unplug = vec![mk("DISP1", 0, 0, 1920, 1080, true, 1.0)];
+        let p3 = plan_monitor_sync(&step3_unplug, (0, 0), &sizes1);
+        assert_eq!(p3.len(), 1);
+        assert_eq!(p3[0].monitor_name, "DISP1");
+
+        let step4_reattach = vec![
+            mk("DISP1", 0, 0, 1920, 1080, true, 1.0),
+            mk("DISP3", 1920, 0, 3840, 2160, false, 1.5),
+        ];
+        let p4 = plan_monitor_sync(&step4_reattach, (0, 0), &sizes1);
+        assert_eq!(p4.len(), 2);
+        assert!(!p4[0].needs_reconfigure);
+        assert!(p4[1].needs_reconfigure && p4[1].monitor_name == "DISP3");
     }
 }

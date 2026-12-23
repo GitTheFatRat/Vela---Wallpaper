@@ -52,10 +52,13 @@ pub struct GpuContext {
 
 /// Packs `(width, height, time_secs, 0.0)` into a 16-byte little-endian uniform payload.
 pub fn build_uniform_bytes(width: u32, height: u32, time_secs: f32) -> [u8; 16] {
+    let w = width.clamp(1, post_renderer::MAX_TEXTURE_DIM) as f32;
+    let h = height.clamp(1, post_renderer::MAX_TEXTURE_DIM) as f32;
+    let t = post_renderer::wrap_shader_time_f64(f64::from(time_secs));
     let mut bytes = [0u8; 16];
-    bytes[0..4].copy_from_slice(&(width as f32).to_le_bytes());
-    bytes[4..8].copy_from_slice(&(height as f32).to_le_bytes());
-    bytes[8..12].copy_from_slice(&time_secs.to_le_bytes());
+    bytes[0..4].copy_from_slice(&w.to_le_bytes());
+    bytes[4..8].copy_from_slice(&h.to_le_bytes());
+    bytes[8..12].copy_from_slice(&t.to_le_bytes());
     bytes[12..16].copy_from_slice(&0.0f32.to_le_bytes());
     bytes
 }

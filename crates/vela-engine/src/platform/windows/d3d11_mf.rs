@@ -42,9 +42,11 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateSourceReaderFromByteStream, MFMediaType_Video, MFNominalRange_Wide, MFShutdown,
     MFStartup, MFVideoFormat_NV12, MFVideoTransferMatrix_BT601, MFSTARTUP_LITE, MF_ACCESSMODE_READ,
     MF_API_VERSION, MF_FILEFLAGS_NONE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_OPENMODE_FAIL_IF_NOT_EXIST,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_OPENMODE_FAIL_IF_NOT_EXIST,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_D3D_MANAGER,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -870,12 +872,119 @@ pub fn reconcile_mf_fps(
     (clamped_mf, false)
 }
 
-fn read_media_type_metadata(mt: &IMFMediaType) -> (u32, u32, u32, YuvMetadata) {
-    // SAFETY: Queries standard integer attributes on a live video IMFMediaType.
+#[derive(Debug, Clone, Copy)]
+struct VideoMediaMeta {
+    width: u32,
+    height: u32,
+    aperture_offset: (u32, u32),
+    pixel_aspect: (u32, u32),
+    fps: u32,
+    yuv: YuvMetadata,
+}
+
+/// Extracts `(offset_x, offset_y, width, height)` from a 16-byte `MFVideoArea` aperture blob.
+///
+/// Each `MFOffset` stores `[fract: u16, value: i16]` in little-endian layout.
+pub fn extract_visible_aperture(blob: &[u8], coded_w: u32, coded_h: u32) -> (u32, u32, u32, u32) {
+    if blob.len() < 16 {
+        return (0, 0, coded_w, coded_h);
+    }
+    let off_x = i16::from_le_bytes([blob[2], blob[3]]);
+    let off_y = i16::from_le_bytes([blob[6], blob[7]]);
+    let cx = i32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]);
+    let cy = i32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
+    if off_x < 0 || off_y < 0 || cx < 2 || cy < 2 {
+        return (0, 0, coded_w, coded_h);
+    }
+    let (ox, oy, w, h) = (off_x as u32, off_y as u32, cx as u32, cy as u32);
+    if ox.checked_add(w).is_some_and(|r| r <= coded_w)
+        && oy.checked_add(h).is_some_and(|b| b <= coded_h)
+    {
+        (ox, oy, w, h)
+    } else {
+        (0, 0, coded_w, coded_h)
+    }
+}
+
+/// Extracts visible `(width, height)` from a 16-byte `MFVideoArea` aperture blob when valid.
+pub fn extract_visible_aperture_size(blob: &[u8], coded_w: u32, coded_h: u32) -> (u32, u32) {
+    let (_, _, w, h) = extract_visible_aperture(blob, coded_w, coded_h);
+    (w, h)
+}
+
+/// Converts stored pixel dimensions into display aspect dimensions using `MF_MT_PIXEL_ASPECT_RATIO`.
+pub fn compute_display_aspect_size(
+    width: u32,
+    height: u32,
+    par_num: u32,
+    par_den: u32,
+) -> (u32, u32) {
+    let w = width.clamp(1, 16_384);
+    let h = height.clamp(1, 16_384);
+    if par_num == 0 || par_den == 0 || par_num == par_den {
+        return (w, h);
+    }
+    let ratio = (f64::from(par_num) / f64::from(par_den)).clamp(0.1, 10.0);
+    if ratio >= 1.0 {
+        (
+            (f64::from(w) * ratio).round().clamp(1.0, 16_384.0) as u32,
+            h,
+        )
+    } else {
+        (
+            w,
+            (f64::from(h) / ratio).round().clamp(1.0, 16_384.0) as u32,
+        )
+    }
+}
+
+/// Computes an even-aligned NV12 `D3D11_BOX` `(left, top, right, bottom)` clamped within coded bounds.
+pub fn compute_even_nv12_copy_box(
+    off_x: u32,
+    off_y: u32,
+    visible_w: u32,
+    visible_h: u32,
+    coded_w: u32,
+    coded_h: u32,
+) -> (u32, u32, u32, u32) {
+    let cw = coded_w.max(2) & !1;
+    let ch = coded_h.max(2) & !1;
+    let left = (off_x & !1).min(cw.saturating_sub(2));
+    let top = (off_y & !1).min(ch.saturating_sub(2));
+    let avail_w = cw.saturating_sub(left);
+    let avail_h = ch.saturating_sub(top);
+    let (w, h) = compute_even_nv12_copy_size(visible_w, visible_h, avail_w, avail_h);
+    (left, top, left + w, top + h)
+}
+
+fn read_media_type_metadata(mt: &IMFMediaType) -> VideoMediaMeta {
+    // SAFETY: Queries standard integer and 16-byte `MFVideoArea` attributes on a live video IMFMediaType.
     unsafe {
         let size = mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
-        let width = ((size >> 32) as u32).max(2);
-        let height = ((size & 0xFFFF_FFFF) as u32).max(2);
+        let coded_w = ((size >> 32) as u32).max(2);
+        let coded_h = ((size & 0xFFFF_FFFF) as u32).max(2);
+        let mut ap_buf = [0u8; 16];
+        let mut ap_len = 0u32;
+        let (off_x, off_y, width, height) = if mt
+            .GetBlob(
+                &MF_MT_MINIMUM_DISPLAY_APERTURE,
+                &mut ap_buf,
+                Some(&mut ap_len),
+            )
+            .is_ok()
+        {
+            extract_visible_aperture(&ap_buf[..(ap_len as usize).min(16)], coded_w, coded_h)
+        } else {
+            (0, 0, coded_w, coded_h)
+        };
+        let par = mt.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).unwrap_or(0);
+        let par_num = (par >> 32) as u32;
+        let par_den = (par & 0xFFFF_FFFF) as u32;
+        let pixel_aspect = if par_num > 0 && par_den > 0 {
+            (par_num, par_den)
+        } else {
+            (1, 1)
+        };
         let rate = mt.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
         let num = (rate >> 32) as u32;
         let den = (rate & 0xFFFF_FFFF) as u32;
@@ -890,7 +999,14 @@ fn read_media_type_metadata(mt: &IMFMediaType) -> (u32, u32, u32, YuvMetadata) {
             is_bt601: matrix == MFVideoTransferMatrix_BT601.0 as u32,
             full_range: nominal == MFNominalRange_Wide.0 as u32,
         };
-        (width, height, fps, yuv)
+        VideoMediaMeta {
+            width,
+            height,
+            aperture_offset: (off_x, off_y),
+            pixel_aspect,
+            fps,
+            yuv,
+        }
     }
 }
 
@@ -934,7 +1050,7 @@ pub fn windows_path_to_file_uri(path: &Path) -> String {
 fn open_source_reader(
     path: &Path,
     manager: &IMFDXGIDeviceManager,
-) -> Result<(IMFSourceReader, u32, u32, u32, YuvMetadata), MfError> {
+) -> Result<(IMFSourceReader, VideoMediaMeta), MfError> {
     let mut attrs = None;
     // SAFETY: Creates IMFAttributes bag for hardware-accelerated DXGI-backed SourceReader.
     unsafe {
@@ -998,8 +1114,26 @@ fn open_source_reader(
     let actual_mt =
         unsafe { reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) }
             .map_err(|err| map_win_err("GetCurrentMediaType", err))?;
-    let (w, h, fps, yuv) = read_media_type_metadata(&actual_mt);
-    Ok((reader, w, h, fps, yuv))
+    let meta = read_media_type_metadata(&actual_mt);
+    Ok((reader, meta))
+}
+
+/// Computes safe even NV12 copy dimensions bounded by both visible and coded surface sizes.
+pub fn compute_even_nv12_copy_size(
+    visible_w: u32,
+    visible_h: u32,
+    coded_w: u32,
+    coded_h: u32,
+) -> (u32, u32) {
+    (
+        visible_w.min(coded_w).max(2) & !1,
+        visible_h.min(coded_h).max(2) & !1,
+    )
+}
+
+/// Returns whether the direct zero-copy SRV cache should be cleared before lookup.
+pub fn should_reset_srv_cache(cached_tex_ptr: usize, new_tex_ptr: usize) -> bool {
+    cached_tex_ptr != new_tex_ptr
 }
 
 /// Hardware Media Foundation decoder outputting D3D11 NV12 SRVs with zero CPU readback.
@@ -1017,9 +1151,12 @@ struct MfZeroCopyDecoder {
         ID3D11ShaderResourceView,
         ID3D11ShaderResourceView,
     )>,
+    staging_size: (u32, u32),
     dxgi_manager: IMFDXGIDeviceManager,
     pub width: u32,
     pub height: u32,
+    pub aperture_offset: (u32, u32),
+    pub pixel_aspect: (u32, u32),
     pub fps: u32,
     container_ext: String,
     fps_reconciled: bool,
@@ -1045,7 +1182,7 @@ impl MfZeroCopyDecoder {
                 .ResetDevice(device, reset_token)
                 .map_err(|err| map_win_err("IMFDXGIDeviceManager::ResetDevice", err))?;
         }
-        let (reader, width, height, fps, yuv) = open_source_reader(path, &manager)?;
+        let (reader, meta) = open_source_reader(path, &manager)?;
         let container_ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -1060,13 +1197,16 @@ impl MfZeroCopyDecoder {
             direct_srv_cache: HashMap::new(),
             active_is_direct: false,
             staging: None,
+            staging_size: (0, 0),
             dxgi_manager: manager,
-            width,
-            height,
-            fps,
+            width: meta.width,
+            height: meta.height,
+            aperture_offset: meta.aperture_offset,
+            pixel_aspect: meta.pixel_aspect,
+            fps: meta.fps,
             container_ext,
             fps_reconciled: false,
-            yuv,
+            yuv: meta.yuv,
             has_frame: false,
             last_pts_hns: None,
         })
@@ -1109,7 +1249,7 @@ impl MfZeroCopyDecoder {
     ) -> Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)> {
         let tex_ptr = tex.as_raw() as usize;
         if array_size > 1 {
-            if self.direct_srv_cache_tex != tex_ptr {
+            if should_reset_srv_cache(self.direct_srv_cache_tex, tex_ptr) {
                 self.direct_srv_cache.clear();
                 self.direct_srv_cache_tex = tex_ptr;
             }
@@ -1126,6 +1266,45 @@ impl MfZeroCopyDecoder {
                 .insert(subresource, (y_srv.clone(), uv_srv.clone()));
         }
         Some((y_srv, uv_srv))
+    }
+
+    fn copy_sample_to_staging_nv12(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        tex: &ID3D11Texture2D,
+        subresource: u32,
+        coded_w: u32,
+        coded_h: u32,
+    ) -> Result<(), MfError> {
+        let (left, top, right, bottom) = compute_even_nv12_copy_box(
+            self.aperture_offset.0,
+            self.aperture_offset.1,
+            self.width,
+            self.height,
+            coded_w,
+            coded_h,
+        );
+        let (copy_w, copy_h) = (right - left, bottom - top);
+        if self.staging.is_none() || self.staging_size != (copy_w, copy_h) {
+            self.staging = Some(create_staging_nv12(device, copy_w, copy_h)?);
+            self.staging_size = (copy_w, copy_h);
+        }
+        if let Some((ref dst, _, _)) = self.staging {
+            let src_box = D3D11_BOX {
+                left,
+                top,
+                front: 0,
+                right,
+                bottom,
+                back: 1,
+            };
+            // SAFETY: GPU-to-GPU copy inside VRAM from decoded NV12 subresource into persistent SRV texture.
+            unsafe {
+                context.CopySubresourceRegion(dst, 0, 0, 0, 0, tex, subresource, Some(&src_box));
+            }
+        }
+        Ok(())
     }
 
     fn bind_sample_nv12(
@@ -1168,7 +1347,9 @@ impl MfZeroCopyDecoder {
         }
 
         let has_srv = (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0;
-        let matches_visible = desc.Width == self.width && desc.Height == self.height;
+        let matches_visible = self.aperture_offset == (0, 0)
+            && desc.Width == self.width
+            && desc.Height == self.height;
         if has_srv && matches_visible {
             if let Some((y_srv, uv_srv)) =
                 self.get_or_create_direct_srvs(device, &tex, desc.ArraySize, subresource)
@@ -1182,30 +1363,39 @@ impl MfZeroCopyDecoder {
             }
         }
 
-        let (copy_w, copy_h) = (
-            self.width.min(desc.Width).max(2) & !1,
-            self.height.min(desc.Height).max(2) & !1,
-        );
-        if self.staging.is_none() {
-            self.staging = Some(create_staging_nv12(device, copy_w, copy_h)?);
-        }
-        if let Some((ref dst, _, _)) = self.staging {
-            let src_box = D3D11_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: copy_w,
-                bottom: copy_h,
-                back: 1,
-            };
-            // SAFETY: GPU-to-GPU copy inside VRAM from decoded NV12 subresource into persistent SRV texture.
-            unsafe {
-                context.CopySubresourceRegion(dst, 0, 0, 0, 0, &tex, subresource, Some(&src_box));
-            }
-        }
+        self.copy_sample_to_staging_nv12(
+            device,
+            context,
+            &tex,
+            subresource,
+            desc.Width,
+            desc.Height,
+        )?;
         self.active_is_direct = false;
         self.has_frame = true;
         Ok(("gpu-copy-nv12", desc.Width, desc.Height, desc.ArraySize))
+    }
+
+    fn refresh_media_type(&mut self) {
+        let Some(ref reader) = self.source_reader else {
+            return;
+        };
+        // SAFETY: Reads updated output media type after `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED`.
+        if let Ok(mt) =
+            unsafe { reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) }
+        {
+            let meta = read_media_type_metadata(&mt);
+            self.width = meta.width;
+            self.height = meta.height;
+            self.aperture_offset = meta.aperture_offset;
+            self.pixel_aspect = meta.pixel_aspect;
+            self.fps = meta.fps;
+            self.yuv = meta.yuv;
+            self.fps_reconciled = false;
+            self.clear_direct_srv_cache();
+            self.staging = None;
+            self.staging_size = (0, 0);
+        }
     }
 
     fn read_next_frame(
@@ -1234,6 +1424,9 @@ impl MfZeroCopyDecoder {
                         Some(&mut sample),
                     )
                     .map_err(|err| map_win_err("IMFSourceReader::ReadSample", err))?;
+            }
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+                self.refresh_media_type();
             }
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
                 if attempt < 2 {
@@ -1316,9 +1509,19 @@ impl MfZeroCopyDecoder {
         if self.active_is_direct {
             if let Some(sample) = self.current_sample.take() {
                 if let Some((tex, idx)) = extract_sample_dxgi_texture(&sample) {
-                    let (cw, ch) = (self.width.max(2) & !1, self.height.max(2) & !1);
-                    if self.staging.is_none() {
+                    let (cw, ch) = compute_even_nv12_copy_size(
+                        self.width,
+                        self.height,
+                        self.width,
+                        self.height,
+                    );
+                    if self.staging.is_none() || self.staging_size != (cw, ch) {
                         self.staging = create_staging_nv12(device, cw, ch).ok();
+                        self.staging_size = if self.staging.is_some() {
+                            (cw, ch)
+                        } else {
+                            (0, 0)
+                        };
                     }
                     if let Some((ref dst, _, _)) = self.staging {
                         let src_box = D3D11_BOX {
@@ -1388,10 +1591,13 @@ impl D3d11StaticRenderer {
         height: u32,
         rgba: &[u8],
     ) -> Result<Self, MfError> {
-        let expected = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
-        if width == 0 || height == 0 || rgba.len() < expected {
+        let Some(pitch) = width.checked_mul(4) else {
+            return Err(MfError::Other("RGBA pitch overflow".into()));
+        };
+        let Some(expected) = (pitch as usize).checked_mul(height as usize) else {
+            return Err(MfError::Other("RGBA buffer size overflow".into()));
+        };
+        if width == 0 || height == 0 || width > 16384 || height > 16384 || rgba.len() < expected {
             return Err(MfError::Other(
                 "invalid RGBA image dimensions or buffer".into(),
             ));
@@ -1412,7 +1618,7 @@ impl D3d11StaticRenderer {
         };
         let init = D3D11_SUBRESOURCE_DATA {
             pSysMem: rgba.as_ptr().cast::<c_void>(),
-            SysMemPitch: width * 4,
+            SysMemPitch: pitch,
             SysMemSlicePitch: 0,
         };
         let mut tex: Option<ID3D11Texture2D> = None;
@@ -1551,30 +1757,53 @@ impl D3d11WallpaperHost {
     }
 
     pub fn render_all(&self, params: PostProcessParams, fit: FitMode) -> Result<(), MfError> {
-        let (is_nv12, yuv, tex_size, y_srv, uv_srv, rgba_srv) = if let Some(ref dec) = self.decoder
-        {
-            if !dec.has_frame {
+        let (is_nv12, yuv, tex_size, display_size, y_srv, uv_srv, rgba_srv) =
+            if let Some(ref dec) = self.decoder {
+                if !dec.has_frame {
+                    return Ok(());
+                }
+                let (y, uv) = dec.active_srvs();
+                let dar_size = compute_display_aspect_size(
+                    dec.width,
+                    dec.height,
+                    dec.pixel_aspect.0,
+                    dec.pixel_aspect.1,
+                );
+                (
+                    true,
+                    dec.yuv,
+                    (dec.width, dec.height),
+                    dar_size,
+                    y,
+                    uv,
+                    None,
+                )
+            } else if let Some(ref img) = self.static_image {
+                (
+                    false,
+                    YuvMetadata::default(),
+                    (img.width, img.height),
+                    (img.width, img.height),
+                    None,
+                    None,
+                    Some(img.srv.clone()),
+                )
+            } else {
                 return Ok(());
-            }
-            let (y, uv) = dec.active_srvs();
-            (true, dec.yuv, (dec.width, dec.height), y, uv, None)
-        } else if let Some(ref img) = self.static_image {
-            (
-                false,
-                YuvMetadata::default(),
-                (img.width, img.height),
-                None,
-                None,
-                Some(img.srv.clone()),
-            )
-        } else {
-            return Ok(());
-        };
+            };
 
         let srv_slots = [y_srv, uv_srv, rgba_srv];
+        // Never draw a black frame over the desktop when NV12 SRVs are temporarily unavailable.
+        if is_nv12 && (srv_slots[0].is_none() || srv_slots[1].is_none()) {
+            return Ok(());
+        }
+        if !is_nv12 && srv_slots[2].is_none() {
+            return Ok(());
+        }
 
         for sc in &self.swapchains {
-            let uv_a = compute_fit_uv_transform(tex_size.0, tex_size.1, sc.width, sc.height, fit);
+            let uv_a =
+                compute_fit_uv_transform(display_size.0, display_size.1, sc.width, sc.height, fit);
             self.gpu.draw_post_pass(
                 &sc.rtv, sc.width, sc.height, uv_a, params, is_nv12, yuv, tex_size, &srv_slots,
             )?;
@@ -1963,6 +2192,113 @@ mod tests {
         assert!(dec.direct_srv_cache.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn sl_r13_nv12_bounds_120_frame_loop_1frame_clip_and_switch_reset() {
+        assert_eq!(compute_even_nv12_copy_size(321, 181, 322, 192), (320, 180));
+        assert_eq!(compute_even_nv12_copy_size(1, 1, 1, 1), (2, 2));
+        assert_eq!(compute_even_nv12_copy_size(0, 0, 1920, 1080), (2, 2));
+        assert_eq!(
+            compute_even_nv12_copy_size(3840, 400, 3840, 416),
+            (3840, 400)
+        );
+        assert!(should_reset_srv_cache(0x1000, 0x2000));
+        assert!(!should_reset_srv_cache(0x1000, 0x1000));
+
+        let dist_ff = std::path::PathBuf::from(
+            r"C:\Users\gitth\Desktop\extension\dist\tools\ffmpeg\bin\ffmpeg.exe",
+        );
+        if !dist_ff.is_file() {
+            return;
+        }
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = TempDirGuard(
+            std::env::temp_dir().join(format!("vela_sl_r13_mf_{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&guard.0);
+        std::fs::create_dir_all(&guard.0).expect("mkdir temp");
+
+        let short_mp4 = guard.0.join("loop_short.mp4");
+        let one_frame_mp4 = guard.0.join("one_frame.mp4");
+        let wide_mp4 = guard.0.join("ultrawide.mp4");
+        let gen = |vf: &str, frames: &str, out: &Path| {
+            let mut cmd = std::process::Command::new(&dist_ff);
+            cmd.args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                vf,
+                "-frames:v",
+                frames,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(out)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+            assert!(cmd.status().expect("run ffmpeg").success());
+        };
+        gen("testsrc2=s=320x180:r=30:d=0.4", "10", &short_mp4);
+        gen("color=c=0x40A0E0:s=320x180:r=30:d=0.1", "1", &one_frame_mp4);
+        gen("color=c=0xE08040:s=640x68:r=30:d=0.2", "4", &wide_mp4);
+
+        let _com = ComGuard::init_mta().expect("COM");
+        let _mf = MfGuard::startup().expect("MF");
+        let gpu = D3d11Context::new().expect("D3D11");
+
+        // 1. 120-frame EOF loop stays bounded in direct_srv_cache and pool array_size.
+        let mut dec = MfZeroCopyDecoder::open(&gpu.device, &short_mp4).expect("open short");
+        for _ in 0..120 {
+            let _ = dec
+                .read_next_frame(&gpu.device, &gpu.context, true)
+                .expect("120 loop frame");
+            assert!(dec.direct_srv_cache.len() <= 32);
+        }
+        // 2. Deep pause -> Resume keeps valid frame without stale cache.
+        dec.keep_last_frame_release_sample(&gpu.device, &gpu.context);
+        assert!(dec.direct_srv_cache.is_empty());
+        assert!(dec.current_sample.is_none());
+        let resumed = dec
+            .read_next_frame(&gpu.device, &gpu.context, true)
+            .expect("resume frame");
+        assert!(resumed.coded_width >= 320);
+
+        // 3. 1-frame clip loops cleanly without infinite spin (or returns honest error).
+        let mut one = MfZeroCopyDecoder::open(&gpu.device, &one_frame_mp4).expect("open 1f");
+        let _ = one
+            .read_next_frame(&gpu.device, &gpu.context, true)
+            .expect("1f 0");
+        for _ in 0..5 {
+            let _ = one.read_next_frame(&gpu.device, &gpu.context, true);
+        }
+
+        // 4. Switch to ultrawide clip resets decoder/staging cleanly (no dirty resolution carryover).
+        drop(one);
+        drop(dec);
+        let mut wide = MfZeroCopyDecoder::open(&gpu.device, &wide_mp4).expect("open wide");
+        let wf = wide
+            .read_next_frame(&gpu.device, &gpu.context, true)
+            .expect("wide frame");
+        assert_eq!((wide.width, wide.height), (640, 68));
+        assert!(wf.coded_width >= 640);
+        assert!(D3d11StaticRenderer::upload(&gpu.device, 0, 10, &[]).is_err());
+        assert!(D3d11StaticRenderer::upload(&gpu.device, 20_000, 10, &[]).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -2169,5 +2505,72 @@ mod truth_r4_hlsl_tests {
                 assert!(st.4 > 40.0, "{mode:?} should show pillarbox black bars");
             }
         }
+    }
+
+    #[test]
+    fn sl_r17_aperture_offset_copy_box_and_pixel_aspect_ratio() {
+        use super::{
+            compute_display_aspect_size, compute_even_nv12_copy_box, extract_visible_aperture,
+        };
+        let make_area = |ox: i16, oy: i16, cx: i32, cy: i32| -> [u8; 16] {
+            let mut b = [0u8; 16];
+            b[2..4].copy_from_slice(&ox.to_le_bytes());
+            b[6..8].copy_from_slice(&oy.to_le_bytes());
+            b[8..12].copy_from_slice(&cx.to_le_bytes());
+            b[12..16].copy_from_slice(&cy.to_le_bytes());
+            b
+        };
+        // Non-zero OffsetX/OffsetY parsed faithfully inside coded bounds.
+        assert_eq!(
+            extract_visible_aperture(&make_area(16, 12, 640, 360), 704, 400),
+            (16, 12, 640, 360)
+        );
+        // Negative offset, overflow past coded_w, tiny cx, and short blob fall back safely.
+        assert_eq!(
+            extract_visible_aperture(&make_area(-4, 0, 640, 360), 704, 400),
+            (0, 0, 704, 400)
+        );
+        assert_eq!(
+            extract_visible_aperture(&make_area(100, 0, 640, 360), 704, 400),
+            (0, 0, 704, 400)
+        );
+        assert_eq!(
+            extract_visible_aperture(&make_area(0, 0, 1, 360), 704, 400),
+            (0, 0, 704, 400)
+        );
+        assert_eq!(
+            extract_visible_aperture(&[0u8; 8], 704, 400),
+            (0, 0, 704, 400)
+        );
+
+        // Even-aligned NV12 D3D11_BOX with odd offset and clamped coded bounds.
+        assert_eq!(
+            compute_even_nv12_copy_box(15, 11, 640, 360, 704, 400),
+            (14, 10, 654, 370)
+        );
+        assert_eq!(
+            compute_even_nv12_copy_box(999, 999, 640, 360, 320, 180),
+            (318, 178, 320, 180)
+        );
+        assert_eq!(
+            compute_even_nv12_copy_box(0, 0, 640, 68, 640, 80),
+            (0, 0, 640, 68)
+        );
+
+        // Anamorphic SAR / pixel aspect ratio math (including 0 and extreme ratios).
+        assert_eq!(compute_display_aspect_size(1920, 1080, 1, 1), (1920, 1080));
+        assert_eq!(compute_display_aspect_size(1920, 1080, 0, 0), (1920, 1080));
+        assert_eq!(compute_display_aspect_size(1920, 1080, 4, 0), (1920, 1080));
+        assert_eq!(compute_display_aspect_size(1440, 1080, 4, 3), (1920, 1080));
+        assert_eq!(compute_display_aspect_size(720, 480, 32, 27), (853, 480));
+        assert_eq!(compute_display_aspect_size(640, 480, 1, 2), (640, 960));
+        assert_eq!(
+            compute_display_aspect_size(2000, 1000, 1000, 1),
+            (16_384, 1000)
+        );
+        assert_eq!(
+            compute_display_aspect_size(1000, 2000, 1, 1000),
+            (1000, 16_384)
+        );
     }
 }

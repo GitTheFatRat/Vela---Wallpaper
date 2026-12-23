@@ -88,6 +88,7 @@ fn qa_r5_schedule_overnight_boundary_minutes_and_equal_start_end() {
         start_minute: 22 * 60,
         end_minute: 6 * 60,
         entry_ids: vec!["n1".to_string()],
+        days_of_week: Vec::new(),
     };
     assert!(!night.matches_minute(21 * 60 + 59));
     assert!(night.matches_minute(22 * 60));
@@ -102,6 +103,7 @@ fn qa_r5_schedule_overnight_boundary_minutes_and_equal_start_end() {
         start_minute: 8 * 60,
         end_minute: 8 * 60,
         entry_ids: vec!["e1".to_string()],
+        days_of_week: Vec::new(),
     };
     assert!(all_day.matches_minute(0));
     assert!(all_day.matches_minute(8 * 60));
@@ -119,6 +121,7 @@ fn qa_r5_schedule_overnight_boundary_minutes_and_equal_start_end() {
             start_minute: 0,
             end_minute: 1439,
             entry_ids: vec![],
+            days_of_week: Vec::new(),
         }],
     };
     assert_eq!(resolve_active_wallpaper(&pl, 10 * 60, 0), Some("main"));
@@ -131,6 +134,7 @@ fn qa_r5_bug_032_schedule_silently_wraps_invalid_minutes_24_00_and_25_99() {
         start_minute: 25 * 60 + 99,
         end_minute: 24 * 60,
         entry_ids: vec!["x".to_string()],
+        days_of_week: Vec::new(),
     };
     // Silently wraps via `% 1440` into 02:39 -> 00:00 and matches 03:00!
     assert!(

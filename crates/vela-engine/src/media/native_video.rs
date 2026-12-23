@@ -11,7 +11,9 @@ pub const BACKEND_FFMPEG_PIPE: &str = "ffmpeg-pipe";
 pub const BACKEND_WGPU_SHADER: &str = "wgpu-shader";
 
 pub const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005u32 as i32;
+pub const DXGI_ERROR_DEVICE_HUNG: i32 = 0x887A_0006u32 as i32;
 pub const DXGI_ERROR_DEVICE_RESET: i32 = 0x887A_0007u32 as i32;
+pub const DXGI_ERROR_DRIVER_INTERNAL_ERROR: i32 = 0x887A_0020u32 as i32;
 
 #[allow(dead_code)]
 pub const POST_PASS_HLSL_SOURCE: &str = include_str!("../renderer/post_pass.hlsl");
@@ -140,9 +142,15 @@ pub fn should_present_frame(
     now.saturating_duration_since(last) >= min_interval
 }
 
-/// Returns true when a Direct3D/DXGI `HRESULT` indicates device removal or reset.
+/// Returns true when a Direct3D/DXGI `HRESULT` indicates device removal, reset, hang, or driver loss.
 pub fn is_device_removed_hr(hr: i32) -> bool {
-    hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
+    matches!(
+        hr,
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
 }
 
 #[cfg(test)]
@@ -227,6 +235,31 @@ mod tests {
         assert!(is_device_removed_hr(DXGI_ERROR_DEVICE_REMOVED));
         assert!(is_device_removed_hr(DXGI_ERROR_DEVICE_RESET));
         assert!(!is_device_removed_hr(0));
+    }
+
+    #[test]
+    fn sl_r13_device_loss_codes_and_extreme_vfr_pacing() {
+        assert!(is_device_removed_hr(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(is_device_removed_hr(DXGI_ERROR_DEVICE_HUNG));
+        assert!(is_device_removed_hr(DXGI_ERROR_DEVICE_RESET));
+        assert!(is_device_removed_hr(DXGI_ERROR_DRIVER_INTERNAL_ERROR));
+        assert!(!is_device_removed_hr(0x087A_0001u32 as i32)); // DXGI_STATUS_OCCLUDED
+        assert!(!is_device_removed_hr(0x887A_000Au32 as i32)); // DXGI_ERROR_WAS_STILL_DRAWING
+
+        // Extreme VFR, overflow/underflow HNS timestamps, and bad speeds never panic or spin.
+        for speed in [0.0, 0.5, 1.0, 2.0, f32::NAN, f32::INFINITY, -3.0] {
+            for (prev, curr, fps) in [
+                (None, 0i64, 0u32),
+                (Some(i64::MAX), i64::MIN, 60),
+                (Some(i64::MIN), i64::MAX, 240),
+                (Some(100), 100, 30),
+                (Some(0), 1, 240),
+                (Some(500_000), 200_000, 60),
+            ] {
+                let d = compute_hns_frame_delay(prev, curr, speed, fps);
+                assert!(d >= Duration::from_millis(2) && d <= Duration::from_secs(2));
+            }
+        }
     }
 
     #[test]

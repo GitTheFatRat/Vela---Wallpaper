@@ -2,6 +2,39 @@ use std::time::Duration;
 
 pub const MIN_SPEED: f32 = 0.5;
 pub const MAX_SPEED: f32 = 2.0;
+pub const MAX_UNIFORM_TEX_DIM: u32 = 16_384;
+
+fn clean_f32(value: f32, lo: f32, hi: f32, default_val: f32) -> f32 {
+    let out = if value.is_finite() {
+        value.clamp(lo, hi)
+    } else {
+        default_val
+    };
+    if out == 0.0 {
+        0.0
+    } else {
+        out
+    }
+}
+
+fn clean_uv_transform(uv: [f32; 4]) -> [f32; 4] {
+    let fallback = [1.0, 1.0, 0.0, 0.0];
+    let mut out = fallback;
+    for i in 0..4 {
+        let v = uv[i];
+        out[i] = if v.is_finite() {
+            let c = v.clamp(-1024.0, 1024.0);
+            if c == 0.0 {
+                0.0
+            } else {
+                c
+            }
+        } else {
+            fallback[i]
+        };
+    }
+    out
+}
 
 #[allow(dead_code)]
 pub const POST_PASS_SHADER_SOURCE: &str = include_str!("../renderer/post_pass.wgsl");
@@ -86,37 +119,13 @@ impl Default for PostProcessParams {
 
 impl PostProcessParams {
     pub fn normalized(mut self) -> Self {
-        self.brightness = if self.brightness.is_finite() {
-            self.brightness.clamp(-0.5, 0.5)
-        } else {
-            0.0
-        };
-        self.contrast = if self.contrast.is_finite() {
-            self.contrast.clamp(0.5, 1.5)
-        } else {
-            1.0
-        };
-        self.saturation = if self.saturation.is_finite() {
-            self.saturation.clamp(0.0, 2.0)
-        } else {
-            1.0
-        };
-        self.blur = if self.blur.is_finite() {
-            self.blur.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.dim = if self.dim.is_finite() {
-            self.dim.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        self.brightness = clean_f32(self.brightness, -0.5, 0.5, 0.0);
+        self.contrast = clean_f32(self.contrast, 0.5, 1.5, 1.0);
+        self.saturation = clean_f32(self.saturation, 0.0, 2.0, 1.0);
+        self.blur = clean_f32(self.blur, 0.0, 1.0, 0.0);
+        self.dim = clean_f32(self.dim, 0.0, 1.0, 0.0);
         self.speed = clamp_speed(self.speed);
-        self.sharpness = if self.sharpness.is_finite() {
-            self.sharpness.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        self.sharpness = clean_f32(self.sharpness, 0.0, 1.0, 0.0);
         self
     }
 
@@ -161,23 +170,21 @@ impl PostProcessParams {
         full_range: bool,
     ) -> [u8; 80] {
         let p = self.normalized();
-        let cf = if crossfade.is_finite() {
-            crossfade.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let texel_w = 1.0 / (tex_size.0.max(1) as f32);
-        let texel_h = 1.0 / (tex_size.1.max(1) as f32);
+        let ua = clean_uv_transform(uv_a);
+        let ub = clean_uv_transform(uv_b);
+        let cf = clean_f32(crossfade, 0.0, 1.0, 0.0);
+        let texel_w = 1.0 / (tex_size.0.clamp(1, MAX_UNIFORM_TEX_DIM) as f32);
+        let texel_h = 1.0 / (tex_size.1.clamp(1, MAX_UNIFORM_TEX_DIM) as f32);
         let yuv_flags = (u32::from(is_bt601) | (u32::from(full_range) << 1)) as f32;
         let values: [f32; 20] = [
-            uv_a[0],
-            uv_a[1],
-            uv_a[2],
-            uv_a[3],
-            uv_b[0],
-            uv_b[1],
-            uv_b[2],
-            uv_b[3],
+            ua[0],
+            ua[1],
+            ua[2],
+            ua[3],
+            ub[0],
+            ub[1],
+            ub[2],
+            ub[3],
             p.brightness,
             p.contrast,
             p.saturation,

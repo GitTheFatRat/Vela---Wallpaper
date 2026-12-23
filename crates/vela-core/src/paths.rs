@@ -16,6 +16,14 @@ pub struct AppPaths {
     pub addons_dir: PathBuf,
 }
 
+/// Returns the directory containing `exe_path`, falling back to `.` for bare filenames.
+pub fn exe_parent_dir(exe_path: &Path) -> PathBuf {
+    match exe_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
 /// Resolves application storage paths without touching global environment directories.
 ///
 /// Uses `exe_dir` whenever `portable.flag` exists alongside the executable or

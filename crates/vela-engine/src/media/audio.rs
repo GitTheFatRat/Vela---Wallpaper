@@ -28,10 +28,14 @@ impl AudioBackend for NullAudioBackend {
 }
 
 fn clamp_unit(value: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(0.0, 1.0)
-    } else {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    let out = value.clamp(0.0, 1.0);
+    if out == 0.0 {
         0.0
+    } else {
+        out
     }
 }
 

@@ -35,12 +35,14 @@ fn truth_r6_schedule_overnight_overlap_and_next_index_cycles() {
                 start_minute: 22 * 60,
                 end_minute: 6 * 60,
                 entry_ids: vec!["night-1".to_string()],
+                days_of_week: Vec::new(),
             },
             ScheduleRule {
                 label: "OverlapLate".to_string(),
                 start_minute: 23 * 60,
                 end_minute: 2 * 60,
                 entry_ids: vec!["late-1".to_string()],
+                days_of_week: Vec::new(),
             },
         ],
     };
@@ -102,7 +104,7 @@ fn truth_r6_daemon_has_no_rotation_or_schedule_timer_and_hardcodes_seed_and_utc(
     let workerw = read_src("crates/vela-engine/src/platform/windows/workerw.rs");
     let has_rotation_timer = daemon.contains("tick_playlists(") && daemon.contains("as_minutes()");
     let uses_local_time =
-        workerw.contains("GetLocalTime") && daemon.contains("local_minute_of_day()");
+        workerw.contains("GetLocalTime") && daemon.contains("local_clock_minute_and_weekday()");
     let hardcodes_seed = daemon.contains("0x5645_4C41");
     assert!(
         has_rotation_timer && uses_local_time && !hardcodes_seed,
@@ -112,12 +114,14 @@ fn truth_r6_daemon_has_no_rotation_or_schedule_timer_and_hardcodes_seed_and_utc(
 
 #[test]
 fn truth_r6_playlists_ui_lacks_schedule_and_assignment_editors() {
-    let en = read_src("locales/en.toml");
-    let vi = read_src("locales/vi.toml");
+    let playlists_ui = read_src("crates/vela-ui/src/pages/playlists.rs");
+    let playlist_core = read_src("crates/vela-core/src/playlist.rs");
     assert!(
-        en.contains("no UI editor in v1.0; edit playlists.json directly")
-            && vi.contains("chưa có giao diện chỉnh ở v1.0; hãy sửa trực tiếp trong playlists.json"),
-        "TRUTH-016: playlists UI note must honestly state schedules/assignments are JSON-only in v1.0"
+        playlist_core.contains("pub fn add_schedule_rule(")
+            && playlist_core.contains("pub fn add_monitor_assignment(")
+            && playlists_ui.contains("playlists.schedule_add")
+            && playlists_ui.contains("playlists.assign_add"),
+        "TRUTH-016: v1.1 playlists UI must expose schedule and monitor assignment editors"
     );
 }
 

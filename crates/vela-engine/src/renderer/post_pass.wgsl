@@ -43,11 +43,15 @@ fn sample_with_transform(tex: texture_2d<f32>, uv: vec2<f32>, xform: vec4<f32>) 
 }
 
 fn linear_to_srgb_approx(linear: vec3<f32>) -> vec3<f32> {
-    return pow(clamp(linear, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    let c = clamp(linear, vec3<f32>(0.0), vec3<f32>(1.0));
+    let safe = max(c, vec3<f32>(0.000001));
+    return select(vec3<f32>(0.0), pow(safe, vec3<f32>(1.0 / 2.2)), c > vec3<f32>(0.0));
 }
 
 fn srgb_to_linear_approx(srgb: vec3<f32>) -> vec3<f32> {
-    return pow(clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    let c = clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let safe = max(c, vec3<f32>(0.000001));
+    return select(vec3<f32>(0.0), pow(safe, vec3<f32>(2.2)), c > vec3<f32>(0.0));
 }
 
 fn sample_rgba_cas_srgb(
@@ -110,7 +114,7 @@ fn sample_nv12_srgb(
     }
 
     // NV12 -> sRGB respecting bt601 (bit 0) and full_range (bit 1) flags packed in sharpen_params.w.
-    let yuv_flags = u32(round(uniforms.sharpen_params.w));
+    let yuv_flags = u32(round(clamp(uniforms.sharpen_params.w, 0.0, 3.0)));
     let is_bt601 = (yuv_flags & 1u) != 0u;
     let is_full_range = (yuv_flags & 2u) != 0u;
     let y = select((y_raw - 16.0 / 255.0) * (255.0 / 219.0), y_raw, is_full_range);

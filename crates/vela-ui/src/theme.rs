@@ -39,6 +39,7 @@ pub struct Palette {
     pub text_muted: Color32,
     pub accent: Color32,
     pub accent_hover: Color32,
+    pub accent_text: Color32,
     pub success: Color32,
     pub warning: Color32,
     pub danger: Color32,
@@ -57,9 +58,10 @@ impl Palette {
         text_muted: Color32::from_rgb(0x8E, 0x8E, 0x98),
         accent: Color32::from_rgb(0x5E, 0x8B, 0xFF),
         accent_hover: Color32::from_rgb(0x72, 0x9B, 0xFF),
+        accent_text: Color32::from_rgb(0x14, 0x14, 0x16),
         success: Color32::from_rgb(0x4B, 0xA6, 0x7A),
         warning: Color32::from_rgb(0xC8, 0x94, 0x45),
-        danger: Color32::from_rgb(0xC7, 0x5B, 0x5B),
+        danger: Color32::from_rgb(0xD9, 0x6B, 0x6B),
     };
 
     pub const LIGHT: Self = Self {
@@ -74,8 +76,9 @@ impl Palette {
         text_muted: Color32::from_rgb(0x5E, 0x5E, 0x68),
         accent: Color32::from_rgb(0x2F, 0x63, 0xE0),
         accent_hover: Color32::from_rgb(0x25, 0x53, 0xC4),
-        success: Color32::from_rgb(0x2C, 0x7A, 0x57),
-        warning: Color32::from_rgb(0x9E, 0x6E, 0x1E),
+        accent_text: Color32::WHITE,
+        success: Color32::from_rgb(0x22, 0x6A, 0x4A),
+        warning: Color32::from_rgb(0x8A, 0x5E, 0x14),
         danger: Color32::from_rgb(0xB5, 0x3D, 0x3D),
     };
 
@@ -128,7 +131,7 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.active.bg_fill = p.accent;
     visuals.widgets.active.weak_bg_fill = p.accent_hover;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.accent_text);
     visuals.widgets.active.corner_radius = CornerRadius::same(RADIUS_CONTROL);
 
     ctx.set_visuals(visuals);
@@ -178,5 +181,32 @@ mod tests {
             dark_muted_surface >= 4.5 && light_muted_surface >= 4.5 && light_muted_sidebar >= 4.5,
             "text_muted contrast below 4.5:1 — dark_surface={dark_muted_surface:.2}, light_surface={light_muted_surface:.2}, light_sidebar={light_muted_sidebar:.2}"
         );
+    }
+
+    #[test]
+    fn sl_r19_palette_wcag_aa_contrast_all_semantic_tokens() {
+        for (name, p) in [("dark", Palette::DARK), ("light", Palette::LIGHT)] {
+            for (bg_name, bg) in [("accent", p.accent), ("accent_hover", p.accent_hover)] {
+                let cr = contrast_ratio(p.accent_text, bg);
+                assert!(cr >= 4.5, "{name} accent_text on {bg_name} = {cr:.2}");
+            }
+            for (bg_name, bg) in [
+                ("window_bg", p.window_bg),
+                ("sidebar_bg", p.sidebar_bg),
+                ("surface", p.surface),
+            ] {
+                for (fg_name, fg) in [
+                    ("text_primary", p.text_primary),
+                    ("text_secondary", p.text_secondary),
+                    ("text_muted", p.text_muted),
+                    ("success", p.success),
+                    ("warning", p.warning),
+                    ("danger", p.danger),
+                ] {
+                    let cr = contrast_ratio(fg, bg);
+                    assert!(cr >= 4.5, "{name} {fg_name} on {bg_name} = {cr:.2}");
+                }
+            }
+        }
     }
 }

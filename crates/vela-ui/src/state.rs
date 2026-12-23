@@ -9,10 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 
 use vela_core::addons::{
-    default_runtime_specs, detect_addon_status_for_mode, download_url_to_file_with_progress,
-    extract_zip_file_safely_strip_root, local_addon_path, remove_addon, resolve_release_live,
-    sha256_file_hex, AddonKind, AddonProgress, AddonSpec, AddonStatus, ChecksumSource,
-    ResolvedReleaseAsset,
+    check_github_updates_live, default_runtime_specs, detect_addon_status_for_mode,
+    download_url_to_file_with_progress, extract_zip_file_safely_strip_root, local_addon_path,
+    remove_addon, resolve_release_live, sha256_file_hex, validate_github_repo_slug, AddonKind,
+    AddonProgress, AddonSpec, AddonStatus, ChecksumSource, ResolvedReleaseAsset, UpdateCheckResult,
 };
 use vela_core::boost::{
     build_optimize_output_path, build_optimize_video_args, BoostFactor, BoostJob, BoostJobState,
@@ -35,7 +35,7 @@ use vela_core::playlist::PlaylistStore;
 use crate::boost_runner::{
     spawn_boost_meta_probe, spawn_boost_worker, BoostEvent, BoostRunRequest, BoostSourceMeta,
 };
-use crate::ipc_client::{IpcClient, ENGINE_EXE_MISSING_SENTINEL};
+use crate::ipc_client::{IpcClient, ENGINE_EXE_MISSING_SENTINEL, ENGINE_START_TIMEOUT};
 use crate::theme::ThemeMode;
 use crate::thumbnails::{
     load_preview_color_image, safe_preview_stem, spawn_thumbnail_worker, ThumbnailResult,
@@ -174,6 +174,11 @@ pub struct SettingsForm {
     pub occlusion_fps: u32,
     pub battery_pause: bool,
     pub battery_saver_pause: bool,
+    pub pause_on_lock: bool,
+    pub hotkeys_enabled: bool,
+    pub hotkey_pause: String,
+    pub hotkey_next: String,
+    pub hotkey_mute: String,
     pub process_blacklist: Vec<String>,
     pub blacklist_draft: String,
     pub renderer: RendererBackend,
@@ -203,6 +208,26 @@ impl SettingsForm {
             occlusion_fps: cfg.performance.occlusion_fps,
             battery_pause: cfg.performance.battery_pause,
             battery_saver_pause: cfg.performance.battery_saver_pause,
+            pause_on_lock: cfg.performance.pause_on_lock,
+            hotkeys_enabled: !cfg.general.tray_hotkeys.is_empty(),
+            hotkey_pause: cfg
+                .general
+                .tray_hotkeys
+                .get(vela_core::hotkeys::HOTKEY_PAUSE)
+                .cloned()
+                .unwrap_or_default(),
+            hotkey_next: cfg
+                .general
+                .tray_hotkeys
+                .get(vela_core::hotkeys::HOTKEY_NEXT)
+                .cloned()
+                .unwrap_or_default(),
+            hotkey_mute: cfg
+                .general
+                .tray_hotkeys
+                .get(vela_core::hotkeys::HOTKEY_MUTE)
+                .cloned()
+                .unwrap_or_default(),
             process_blacklist: cfg.performance.process_blacklist.clone(),
             blacklist_draft: String::new(),
             renderer: cfg.graphics.renderer,
@@ -232,7 +257,27 @@ impl SettingsForm {
         cfg.performance.occlusion_fps = self.occlusion_fps;
         cfg.performance.battery_pause = self.battery_pause;
         cfg.performance.battery_saver_pause = self.battery_saver_pause;
+        cfg.performance.pause_on_lock = self.pause_on_lock;
         cfg.performance.process_blacklist = self.process_blacklist.clone();
+
+        cfg.general.tray_hotkeys.clear();
+        if self.hotkeys_enabled {
+            let mut seen = std::collections::BTreeSet::new();
+            for (action, raw) in [
+                (vela_core::hotkeys::HOTKEY_PAUSE, self.hotkey_pause.as_str()),
+                (vela_core::hotkeys::HOTKEY_NEXT, self.hotkey_next.as_str()),
+                (vela_core::hotkeys::HOTKEY_MUTE, self.hotkey_mute.as_str()),
+            ] {
+                if let Ok(Some(binding)) = vela_core::hotkeys::parse_hotkey(raw) {
+                    let formatted = vela_core::hotkeys::format_hotkey(binding);
+                    if seen.insert(formatted.clone()) {
+                        cfg.general
+                            .tray_hotkeys
+                            .insert(action.to_string(), formatted);
+                    }
+                }
+            }
+        }
 
         cfg.graphics.renderer = self.renderer;
         cfg.graphics.gpu_preference = self.gpu_preference.clone();
@@ -253,6 +298,26 @@ impl SettingsForm {
         cfg.normalize();
     }
 
+    pub fn validate_hotkeys(&self) -> Result<(), (String, vela_core::hotkeys::HotkeyError)> {
+        if !self.hotkeys_enabled {
+            return Ok(());
+        }
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            vela_core::hotkeys::HOTKEY_PAUSE.to_string(),
+            self.hotkey_pause.clone(),
+        );
+        map.insert(
+            vela_core::hotkeys::HOTKEY_NEXT.to_string(),
+            self.hotkey_next.clone(),
+        );
+        map.insert(
+            vela_core::hotkeys::HOTKEY_MUTE.to_string(),
+            self.hotkey_mute.clone(),
+        );
+        vela_core::hotkeys::validate_hotkey_map(&map).map(|_| ())
+    }
+
     pub fn add_blacklist_draft(&mut self) {
         let trimmed = self.blacklist_draft.trim();
         if trimmed.is_empty() {
@@ -271,6 +336,27 @@ impl SettingsForm {
 
 type OptimizeResult = Result<(String, PathBuf, u32), String>;
 
+#[derive(Debug, Clone)]
+pub struct ScheduleDraft {
+    pub label: String,
+    pub start_hhmm: String,
+    pub end_hhmm: String,
+    pub days: [bool; 7],
+    pub entry_ids: Vec<String>,
+}
+
+impl Default for ScheduleDraft {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            start_hhmm: "08:00".to_string(),
+            end_hhmm: "18:00".to_string(),
+            days: [false; 7],
+            entry_ids: Vec::new(),
+        }
+    }
+}
+
 pub struct UiState {
     pub paths: AppPaths,
     pub page: NavPage,
@@ -288,6 +374,7 @@ pub struct UiState {
     pub active_tag: Option<String>,
     pub favorites_only: bool,
     pub daemon_connected: bool,
+    pub engine_error: Option<String>,
     pub status_message: Option<String>,
     pub status_is_error: bool,
     pub addon_specs: Vec<AddonSpec>,
@@ -327,17 +414,34 @@ pub struct UiState {
     pub ipc: IpcClient,
     pub thumb_rx: Option<Receiver<ThumbnailResult>>,
     pub thumb_running: bool,
+    pub thumb_cancel: Option<Arc<AtomicBool>>,
+    pub thumb_worker_active: Option<Arc<AtomicBool>>,
     pub thumb_ffmpeg_missing: bool,
     pub preview_textures: HashMap<String, (PathBuf, egui::TextureHandle)>,
     pub failed_previews: HashSet<(String, PathBuf)>,
     pub thumb_errors: HashMap<String, String>,
+    pub meta_probed_ids: HashSet<String>,
     pub engine_active_backend: Option<String>,
+    pub engine_safe_mode: bool,
     pub last_engine_poll: Option<Instant>,
     pub last_params_ipc_sent: Option<Instant>,
     pub windows_transparency_enabled: Option<bool>,
     pub optimize_preset: OptimizePreset,
     pub optimize_rx: Option<Receiver<OptimizeResult>>,
+    pub optimize_cancel: Option<Arc<AtomicBool>>,
+    pub optimize_worker_active: Option<Arc<AtomicBool>>,
+    pub optimize_source_id: Option<String>,
     pub optimize_running: bool,
+    pub schedule_drafts: HashMap<String, ScheduleDraft>,
+    pub assign_monitor_draft: String,
+    pub assign_target_is_entry: bool,
+    pub assign_target_id: String,
+    pub engine_monitors: Vec<String>,
+    pub update_repo_draft: String,
+    pub update_check_rx: Option<Receiver<Result<UpdateCheckResult, String>>>,
+    pub update_check_running: bool,
+    pub update_check_message: Option<String>,
+    pub update_check_is_error: bool,
 }
 
 impl Drop for UiState {
@@ -348,22 +452,46 @@ impl Drop for UiState {
         if let Some(ref cancel) = self.addon_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(ref cancel) = self.optimize_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
 
-fn default_app_paths() -> AppPaths {
+pub struct UiInstanceLock {
+    _file: std::fs::File,
+}
+
+pub fn try_acquire_ui_instance_lock(lock_path: &Path) -> std::io::Result<Option<UiInstanceLock>> {
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(UiInstanceLock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+pub(crate) fn default_app_paths() -> AppPaths {
     let exe_dir = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .map(|p| vela_core::paths::exe_parent_dir(&p))
         .unwrap_or_else(|| PathBuf::from("."));
     let app_data_dir = std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("Vela"))
         .unwrap_or_else(|| exe_dir.clone());
-    resolve_app_paths_with_config(
-        &exe_dir,
-        &app_data_dir,
-        cfg!(feature = "single-file-portable"),
-    )
+    let force_portable = cfg!(feature = "single-file-portable")
+        || std::env::args().skip(1).any(|a| a == "--portable");
+    resolve_app_paths_with_config(&exe_dir, &app_data_dir, force_portable)
 }
 
 fn load_catalog(language: Language) -> Catalog {
@@ -404,15 +532,81 @@ pub fn parse_enable_transparency_reg_output(output: &str) -> Option<bool> {
     None
 }
 
+fn cleanup_stale_optimize_parts(optimized_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(optimized_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".part.mp4"))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn format_stderr_tail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut tail = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            tail.push(vela_core::diagnostics::sanitize_single_line_log(
+                trimmed, 240,
+            ));
+            if tail.len() > 8 {
+                tail.remove(0);
+            }
+        }
+    }
+    tail.join(" | ")
+}
+
+fn commit_optimized_file(part_out: &Path, final_out: &Path) -> Result<(), String> {
+    vela_core::library::validate_media_file_header(part_out, PackageKind::Video).map_err(
+        |err| {
+            let _ = std::fs::remove_file(part_out);
+            format!("invalid optimized output: {err}")
+        },
+    )?;
+    if final_out.exists() {
+        let backup = final_out.with_extension(format!("bak.{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&backup);
+        if let Err(err) = std::fs::rename(final_out, &backup) {
+            let _ = std::fs::remove_file(part_out);
+            return Err(format!("backup existing optimized copy: {err}"));
+        }
+        return match std::fs::rename(part_out, final_out) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&backup);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = std::fs::rename(&backup, final_out);
+                let _ = std::fs::remove_file(part_out);
+                Err(format!("commit optimized copy: {err}"))
+            }
+        };
+    }
+    std::fs::rename(part_out, final_out).map_err(|e| {
+        let _ = std::fs::remove_file(part_out);
+        format!("commit optimized copy: {e}")
+    })
+}
+
 fn run_optimize_ffmpeg(
     ffmpeg_exe: &Path,
     args: &[String],
     part_out: &Path,
     final_out: &Path,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
-    use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
+    let _ = std::fs::remove_file(part_out);
     let mut cmd = Command::new(ffmpeg_exe);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -424,38 +618,43 @@ fn run_optimize_ffmpeg(
         cmd.creation_flags(0x0800_0000 | 0x0000_4000);
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn ffmpeg: {e}"))?;
-    let stderr_handle = child.stderr.take().map(|err| {
-        thread::spawn(move || {
-            let mut tail = Vec::new();
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                tail.push(line);
-                if tail.len() > 8 {
-                    tail.remove(0);
-                }
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|err| crate::thumbnails::spawn_stderr_tail_drainer(err, 256 * 1024));
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_handle.and_then(|h| h.join().ok());
+            let _ = std::fs::remove_file(part_out);
+            return Err("cancelled".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.and_then(|h| h.join().ok());
+                let _ = std::fs::remove_file(part_out);
+                return Err(format!("wait ffmpeg: {e}"));
             }
-            tail
-        })
-    });
-    let status = child.wait().map_err(|e| format!("wait ffmpeg: {e}"))?;
-    let tail = stderr_handle
+        }
+    };
+    let tail_bytes = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
     if !status.success() {
         let _ = std::fs::remove_file(part_out);
-        let detail = if tail.is_empty() {
+        let detail = format_stderr_tail(&tail_bytes);
+        return Err(if detail.is_empty() {
             format!("exit {status}")
         } else {
-            tail.join(" | ")
-        };
-        return Err(detail);
+            detail
+        });
     }
-    if final_out.exists() {
-        let _ = std::fs::remove_file(final_out);
-    }
-    std::fs::rename(part_out, final_out).map_err(|e| {
-        let _ = std::fs::remove_file(part_out);
-        format!("commit optimized copy: {e}")
-    })
+    commit_optimized_file(part_out, final_out)
 }
 
 fn query_windows_transparency_enabled() -> Option<bool> {
@@ -521,6 +720,7 @@ impl UiState {
             &mut warnings,
         );
         let _ = library.refresh_missing_flags();
+        let _ = library.backfill_missing_file_sizes();
         let pl_path = paths.base_dir.join("playlists.json");
         let (playlist_store, playlists_locked) = load_state_file_guarded(
             &pl_path,
@@ -541,6 +741,7 @@ impl UiState {
         };
 
         let detected_is_igpu = detect_primary_adapter_is_igpu(&config);
+        let update_repo_draft = config.general.update_repo.clone().unwrap_or_default();
         let initial_theme = match config.general.theme {
             vela_core::config::UiTheme::Dark => ThemeMode::Dark,
             vela_core::config::UiTheme::Light => ThemeMode::Light,
@@ -562,6 +763,7 @@ impl UiState {
             active_tag: None,
             favorites_only: false,
             daemon_connected: false,
+            engine_error: None,
             status_message,
             status_is_error,
             addon_specs,
@@ -600,18 +802,36 @@ impl UiState {
             ipc: IpcClient::default(),
             thumb_rx: None,
             thumb_running: false,
+            thumb_cancel: None,
+            thumb_worker_active: None,
             thumb_ffmpeg_missing: false,
             preview_textures: HashMap::new(),
             failed_previews: HashSet::new(),
             thumb_errors: HashMap::new(),
+            meta_probed_ids: HashSet::new(),
             engine_active_backend: None,
+            engine_safe_mode: false,
             last_engine_poll: None,
             last_params_ipc_sent: None,
             windows_transparency_enabled: None,
+            update_repo_draft,
+            update_check_rx: None,
+            update_check_running: false,
+            update_check_message: None,
+            update_check_is_error: false,
             optimize_preset: OptimizePreset::default(),
             optimize_rx: None,
+            optimize_cancel: None,
+            optimize_worker_active: None,
+            optimize_source_id: None,
             optimize_running: false,
+            schedule_drafts: HashMap::new(),
+            assign_monitor_draft: r"\\.\DISPLAY1".to_string(),
+            assign_target_is_entry: false,
+            assign_target_id: String::new(),
+            engine_monitors: Vec::new(),
         };
+        cleanup_stale_optimize_parts(&state.paths.cache_dir.join("optimized"));
         state.refresh_cache_sizes();
         state
     }
@@ -644,7 +864,6 @@ impl UiState {
     }
 
     pub fn set_theme(&mut self, theme: ThemeMode) {
-        self.theme = theme;
         if self.config_locked {
             let msg = self
                 .catalog
@@ -652,13 +871,17 @@ impl UiState {
             self.set_status(msg, true);
             return;
         }
-        self.config.general.theme = match theme {
+        let mut candidate = self.config.clone();
+        candidate.general.theme = match theme {
             ThemeMode::Dark => vela_core::config::UiTheme::Dark,
             ThemeMode::Light => vela_core::config::UiTheme::Light,
         };
-        if let Err(err) = save_config(&self.paths.config_file, &self.config) {
+        if let Err(err) = save_config(&self.paths.config_file, &candidate) {
             self.set_status(err.to_string(), true);
+            return;
         }
+        self.config = candidate;
+        self.theme = theme;
     }
 
     pub fn set_language(&mut self, language: Language) {
@@ -670,15 +893,60 @@ impl UiState {
             self.set_status(msg, true);
             return;
         }
-        self.config.general.language = language;
-        if let Err(err) = save_config(&self.paths.config_file, &self.config) {
+        let mut candidate = self.config.clone();
+        candidate.general.language = language;
+        if let Err(err) = save_config(&self.paths.config_file, &candidate) {
             self.set_status(err.to_string(), true);
             return;
         }
-        match self.ipc.send(&IpcRequest::ApplyConfig) {
-            Ok(_) => self.daemon_connected = true,
-            Err(_) => self.daemon_connected = false,
+        self.config = candidate;
+        match map_ipc_ack(self.ipc.send(&IpcRequest::ApplyConfig)) {
+            IpcAckOutcome::Ok => self.daemon_connected = true,
+            IpcAckOutcome::Rejected(reason) => {
+                self.daemon_connected = true;
+                self.set_status(reason, true);
+            }
+            IpcAckOutcome::Offline(_) => self.daemon_connected = false,
         }
+    }
+
+    pub fn set_check_updates(&mut self, enabled: bool) {
+        if self.config_locked {
+            let msg = self
+                .catalog
+                .t_args("error.state_file_locked", &[("file", "config.toml")]);
+            self.set_status(msg, true);
+            return;
+        }
+        let mut candidate = self.config.clone();
+        candidate.general.check_updates = enabled;
+        if let Err(err) = save_config(&self.paths.config_file, &candidate) {
+            self.set_status(err.to_string(), true);
+            return;
+        }
+        self.config = candidate;
+        self.set_status(self.catalog.t("settings.saved").to_string(), false);
+    }
+
+    pub fn set_auto_setup_addons(&mut self, enabled: bool) {
+        if self.config_locked {
+            self.settings.auto_setup_addons = self.config.storage.auto_setup_addons;
+            let msg = self
+                .catalog
+                .t_args("error.state_file_locked", &[("file", "config.toml")]);
+            self.set_status(msg, true);
+            return;
+        }
+        let mut candidate = self.config.clone();
+        candidate.storage.auto_setup_addons = enabled;
+        if let Err(err) = save_config(&self.paths.config_file, &candidate) {
+            self.settings.auto_setup_addons = self.config.storage.auto_setup_addons;
+            self.set_status(err.to_string(), true);
+            return;
+        }
+        self.config = candidate;
+        self.settings.auto_setup_addons = enabled;
+        self.set_status(self.catalog.t("settings.saved").to_string(), false);
     }
 
     pub fn all_tags(&self) -> Vec<String> {
@@ -767,14 +1035,27 @@ impl UiState {
     }
 
     pub fn backfill_thumbnails(&mut self) {
+        self.backfill_thumbnails_filtered(!self.thumb_ffmpeg_missing);
+    }
+
+    fn backfill_thumbnails_filtered(&mut self, include_videos: bool) {
         let missing: Vec<LibraryEntry> = self
             .library
             .entries
             .iter()
             .filter(|e| {
-                !e.missing
-                    && matches!(e.kind, PackageKind::Video | PackageKind::Image)
-                    && e.preview_path.as_ref().is_none_or(|p| !p.is_file())
+                if e.missing {
+                    return false;
+                }
+                let allowed_kind = matches!(e.kind, PackageKind::Image)
+                    || (include_videos && e.kind == PackageKind::Video);
+                if !allowed_kind {
+                    return false;
+                }
+                let missing_preview = e.preview_path.as_ref().is_none_or(|p| !p.is_file());
+                let missing_dims = (e.width.is_none() || e.height.is_none())
+                    && !self.meta_probed_ids.contains(&e.id);
+                missing_preview || missing_dims
             })
             .cloned()
             .collect();
@@ -785,15 +1066,24 @@ impl UiState {
         if entries.is_empty() || self.thumb_running {
             return;
         }
+        for entry in &entries {
+            self.meta_probed_ids.insert(entry.id.clone());
+        }
         let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
         self.thumb_rx = Some(rx);
         self.thumb_running = true;
+        self.thumb_cancel = Some(Arc::clone(&cancel));
+        self.thumb_worker_active = Some(Arc::clone(&active));
         spawn_thumbnail_worker(
             entries,
             self.paths.addons_dir.clone(),
             self.preview_cache_dir(),
             self.paths.portable,
             tx,
+            cancel,
+            active,
         );
     }
 
@@ -815,6 +1105,7 @@ impl UiState {
         }
 
         let mut dirty = false;
+        let cache_dir = self.preview_cache_dir();
         for res in results {
             if res.ffmpeg_missing {
                 self.thumb_ffmpeg_missing = true;
@@ -838,6 +1129,24 @@ impl UiState {
                     entry.default_fps = fps;
                     dirty = true;
                 }
+                if let (Some(w), Some(h)) = (res.width, res.height) {
+                    if w > 0 && h > 0 && (entry.width != Some(w) || entry.height != Some(h)) {
+                        entry.width = Some(w);
+                        entry.height = Some(h);
+                        dirty = true;
+                    }
+                }
+                if let Some(bytes) = res.file_size_bytes {
+                    if bytes > 0 && entry.file_size_bytes != Some(bytes) {
+                        entry.file_size_bytes = Some(bytes);
+                        dirty = true;
+                    }
+                }
+            } else if let Some(orphan) = res.preview_path {
+                // Entry was removed while the worker was generating its thumbnail; clean up.
+                if orphan.parent() == Some(cache_dir.as_path()) {
+                    let _ = std::fs::remove_file(&orphan);
+                }
             }
         }
         if dirty {
@@ -846,6 +1155,9 @@ impl UiState {
         if closed {
             self.thumb_rx = None;
             self.thumb_running = false;
+            self.thumb_cancel = None;
+            self.thumb_worker_active = None;
+            self.backfill_thumbnails_filtered(!self.thumb_ffmpeg_missing);
         }
     }
 
@@ -903,6 +1215,7 @@ impl UiState {
         self.preview_textures.remove(id);
         self.failed_previews.retain(|(k, _)| k != id);
         self.thumb_errors.remove(id);
+        self.meta_probed_ids.remove(id);
         self.save_library()?;
         if let Some(entry) = self.library.get(id).cloned() {
             self.enqueue_thumbnails(vec![entry]);
@@ -920,9 +1233,25 @@ impl UiState {
             if self.active_entry_id.as_deref() == Some(id) {
                 self.active_entry_id = None;
             }
+            if self.optimize_source_id.as_deref() == Some(id) {
+                if let Some(ref cancel) = self.optimize_cancel {
+                    cancel.store(true, Ordering::Release);
+                }
+            }
+            let safe_id = safe_preview_stem(id);
+            let cache_dir = self.preview_cache_dir();
+            let cached_preview = cache_dir.join(format!("{safe_id}.jpg"));
+            if cached_preview.parent() == Some(cache_dir.as_path()) {
+                let _ = std::fs::remove_file(&cached_preview);
+            }
             self.preview_textures.remove(id);
             self.failed_previews.retain(|(k, _)| k != id);
             self.thumb_errors.remove(id);
+            self.meta_probed_ids.remove(id);
+            if vela_core::playlist::remove_entry_references(&mut self.playlist_store, id) {
+                let _ = self.save_playlists();
+                self.notify_engine_playlists_saved();
+            }
             if let Err(err) = self.save_library() {
                 self.set_status(err, true);
             }
@@ -947,10 +1276,11 @@ impl UiState {
                 .collect();
             entry.favorite = self.inspector.favorite;
             let clamp = |v: f32, lo: f32, hi: f32, def: f32| {
-                if v.is_finite() {
-                    v.clamp(lo, hi)
+                let out = if v.is_finite() { v.clamp(lo, hi) } else { def };
+                if out == 0.0 {
+                    0.0
                 } else {
-                    def
+                    out
                 }
             };
             entry.volume = clamp(self.inspector.volume, 0.0, 1.0, 0.0);
@@ -966,10 +1296,33 @@ impl UiState {
         }
     }
 
+    pub fn notify_engine_active_config_changed(&mut self) {
+        if !self.daemon_connected {
+            return;
+        }
+        match map_ipc_ack(self.ipc.send(&IpcRequest::ApplyConfig)) {
+            IpcAckOutcome::Ok => {}
+            IpcAckOutcome::Rejected(reason) => self.set_status(reason, true),
+            IpcAckOutcome::Offline(_) => {
+                self.daemon_connected = false;
+                self.engine_active_backend = None;
+            }
+        }
+    }
+
     pub fn notify_engine_playlists_saved(&mut self) {
-        if self.daemon_connected && self.ipc.send(&IpcRequest::ApplyConfig).is_err() {
-            self.daemon_connected = false;
-            self.engine_active_backend = None;
+        if self.daemon_connected {
+            match map_ipc_ack(self.ipc.send(&IpcRequest::ApplyConfig)) {
+                IpcAckOutcome::Ok => {}
+                IpcAckOutcome::Rejected(reason) => {
+                    self.set_status(reason, true);
+                    return;
+                }
+                IpcAckOutcome::Offline(_) => {
+                    self.daemon_connected = false;
+                    self.engine_active_backend = None;
+                }
+            }
         }
         self.set_status(self.catalog.t("playlists.saved").to_string(), false);
     }
@@ -987,7 +1340,11 @@ impl UiState {
             return;
         };
 
-        if let Err(reason) = self.ipc.ensure_engine_running(Duration::from_secs(2)) {
+        let base_dir = self.paths.base_dir.clone();
+        if let Err(reason) = self
+            .ipc
+            .ensure_engine_running_with_logs(ENGINE_START_TIMEOUT, Some(&base_dir))
+        {
             self.daemon_connected = false;
             self.engine_active_backend = None;
             let msg = if reason == ENGINE_EXE_MISSING_SENTINEL {
@@ -996,27 +1353,29 @@ impl UiState {
                 self.catalog
                     .t_args("common.engine_start_failed", &[("reason", &reason)])
             };
+            self.engine_error = Some(msg.clone());
             self.set_status(msg, true);
             return;
         }
+        self.engine_error = None;
 
         let params = self.current_playback_params();
-        match self.ipc.send(&IpcRequest::SetActiveWallpaper {
+        match map_ipc_ack(self.ipc.send(&IpcRequest::SetActiveWallpaper {
             entry_id: id.clone(),
             source_path,
             params: Some(params),
-        }) {
-            Ok(IpcResponse::Error { message, .. }) => {
-                self.daemon_connected = true;
-                self.set_status(message, true);
-            }
-            Ok(_) => {
+        })) {
+            IpcAckOutcome::Ok => {
                 self.daemon_connected = true;
                 self.active_entry_id = Some(id);
                 self.last_params_ipc_sent = Some(Instant::now());
                 self.set_status(self.catalog.t("library.applied_online").to_string(), false);
             }
-            Err(_) => {
+            IpcAckOutcome::Rejected(reason) => {
+                self.daemon_connected = true;
+                self.set_status(reason, true);
+            }
+            IpcAckOutcome::Offline(_) => {
                 self.daemon_connected = false;
                 self.engine_active_backend = None;
                 self.set_status(self.catalog.t("library.applied_offline").to_string(), false);
@@ -1050,13 +1409,23 @@ impl UiState {
         }
         let params = self.current_playback_params();
         self.last_params_ipc_sent = Some(Instant::now());
-        if let Err(err) = self.ipc.send(&IpcRequest::UpdatePlaybackParams(params)) {
-            self.daemon_connected = false;
-            self.engine_active_backend = None;
-            let msg = self
-                .catalog
-                .t_args("library.params_ipc_failed", &[("reason", &err)]);
-            self.set_status(msg, true);
+        match map_ipc_ack(self.ipc.send(&IpcRequest::UpdatePlaybackParams(params))) {
+            IpcAckOutcome::Ok => {}
+            IpcAckOutcome::Rejected(reason) => {
+                self.daemon_connected = true;
+                let msg = self
+                    .catalog
+                    .t_args("library.params_ipc_failed", &[("reason", &reason)]);
+                self.set_status(msg, true);
+            }
+            IpcAckOutcome::Offline(err) => {
+                self.daemon_connected = false;
+                self.engine_active_backend = None;
+                let msg = self
+                    .catalog
+                    .t_args("library.params_ipc_failed", &[("reason", &err)]);
+                self.set_status(msg, true);
+            }
         }
     }
 
@@ -1081,6 +1450,38 @@ impl UiState {
         names
     }
 
+    pub fn apply_engine_state_response(&mut self, res: Result<IpcResponse, String>) {
+        match res {
+            Ok(IpcResponse::State(engine)) => {
+                self.daemon_connected = true;
+                self.engine_safe_mode = engine.safe_mode;
+                self.engine_error = if engine.safe_mode {
+                    Some("safe_mode: wallpaper activation disabled until clean restart".to_string())
+                } else {
+                    None
+                };
+                self.engine_active_backend =
+                    (!engine.active_backend.is_empty()).then_some(engine.active_backend);
+                if !engine.monitors.is_empty() {
+                    self.engine_monitors = engine.monitors;
+                }
+            }
+            Ok(IpcResponse::Error { code, message }) => {
+                self.daemon_connected = true;
+                self.engine_error = Some(format!("{code}: {message}"));
+            }
+            Ok(other) => {
+                self.daemon_connected = true;
+                self.engine_error = Some(format!("unexpected IPC response: {other:?}"));
+            }
+            Err(_) => {
+                self.daemon_connected = false;
+                self.engine_safe_mode = false;
+                self.engine_active_backend = None;
+            }
+        }
+    }
+
     pub fn refresh_engine_state(&mut self, force: bool) {
         if !force {
             if let Some(last) = self.last_engine_poll {
@@ -1090,25 +1491,18 @@ impl UiState {
             }
         }
         self.last_engine_poll = Some(Instant::now());
-        match self.ipc.send(&IpcRequest::GetState) {
-            Ok(IpcResponse::State(engine)) => {
-                self.daemon_connected = true;
-                self.engine_active_backend =
-                    (!engine.active_backend.is_empty()).then_some(engine.active_backend);
-            }
-            Ok(_) => {
-                self.daemon_connected = true;
-            }
-            Err(_) => {
-                self.daemon_connected = false;
-                self.engine_active_backend = None;
-            }
-        }
+        let res = self.ipc.send(&IpcRequest::GetState);
+        self.apply_engine_state_response(res);
     }
 
     pub fn start_engine(&mut self) {
-        match self.ipc.ensure_engine_running(Duration::from_secs(2)) {
+        let base_dir = self.paths.base_dir.clone();
+        match self
+            .ipc
+            .ensure_engine_running_with_logs(ENGINE_START_TIMEOUT, Some(&base_dir))
+        {
             Ok(()) => {
+                self.engine_error = None;
                 self.refresh_engine_state(true);
                 self.set_status(self.catalog.t("common.engine_running").to_string(), false);
             }
@@ -1121,22 +1515,34 @@ impl UiState {
                     self.catalog
                         .t_args("common.engine_start_failed", &[("reason", &reason)])
                 };
+                self.engine_error = Some(msg.clone());
                 self.set_status(msg, true);
             }
         }
     }
 
     pub fn stop_engine(&mut self) {
-        match self.ipc.send(&IpcRequest::Shutdown) {
-            Ok(_) => {
+        match map_ipc_ack(self.ipc.send(&IpcRequest::Shutdown)) {
+            IpcAckOutcome::Ok => {
                 self.daemon_connected = false;
+                self.engine_safe_mode = false;
                 self.engine_active_backend = None;
+                self.engine_error = None;
                 self.set_status(self.catalog.t("common.engine_offline").to_string(), false);
             }
-            Err(err) => {
+            IpcAckOutcome::Rejected(reason) => {
+                self.daemon_connected = true;
+                let msg = self
+                    .catalog
+                    .t_args("common.engine_stop_failed", &[("reason", &reason)]);
+                self.engine_error = Some(msg.clone());
+                self.set_status(msg, true);
+            }
+            IpcAckOutcome::Offline(err) => {
                 let msg = self
                     .catalog
                     .t_args("common.engine_stop_failed", &[("reason", &err)]);
+                self.engine_error = Some(msg.clone());
                 self.set_status(msg, true);
             }
         }
@@ -1172,18 +1578,35 @@ impl UiState {
             self.set_status(msg, true);
             return;
         }
+        if let Err((action, err)) = self.settings.validate_hotkeys() {
+            let msg = format!(
+                "{}: {action} ({err})",
+                self.catalog.t("settings.hotkeys.invalid")
+            );
+            self.set_status(msg, true);
+            return;
+        }
         self.refresh_windows_transparency();
-        self.settings.apply_to_config(&mut self.config);
-        if let Err(err) = save_config(&self.paths.config_file, &self.config) {
+        let mut candidate = self.config.clone();
+        self.settings.apply_to_config(&mut candidate);
+        if let Err(err) = save_config(&self.paths.config_file, &candidate) {
             self.set_status(err.to_string(), true);
             return;
         }
-        match self.ipc.send(&IpcRequest::ApplyConfig) {
-            Ok(_) => {
+        let blacklist_draft = std::mem::take(&mut self.settings.blacklist_draft);
+        self.config = candidate;
+        self.settings = SettingsForm::from_config(&self.config);
+        self.settings.blacklist_draft = blacklist_draft;
+        match map_ipc_ack(self.ipc.send(&IpcRequest::ApplyConfig)) {
+            IpcAckOutcome::Ok => {
                 self.daemon_connected = true;
                 self.set_status(self.catalog.t("settings.saved_applied").to_string(), false);
             }
-            Err(_) => {
+            IpcAckOutcome::Rejected(reason) => {
+                self.daemon_connected = true;
+                self.set_status(reason, true);
+            }
+            IpcAckOutcome::Offline(_) => {
                 self.daemon_connected = false;
                 self.set_status(self.catalog.t("settings.saved_offline").to_string(), false);
             }
@@ -1248,7 +1671,11 @@ impl UiState {
     }
 
     pub fn start_optimize_copy(&mut self) {
-        if self.optimize_running {
+        let worker_busy = self
+            .optimize_worker_active
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire));
+        if self.optimize_running || worker_busy {
             return;
         }
         let Some(ffmpeg_exe) = self.resolve_ffmpeg_exe_path() else {
@@ -1276,6 +1703,18 @@ impl UiState {
             return;
         }
         let final_out = build_optimize_output_path(&entry.source_path, &out_dir, preset);
+        if let (Ok(src_canon), Ok(out_canon)) = (
+            std::fs::canonicalize(&entry.source_path),
+            std::fs::canonicalize(&final_out),
+        ) {
+            if src_canon == out_canon {
+                self.set_status(
+                    self.catalog.t("library.optimize_same_file").to_string(),
+                    true,
+                );
+                return;
+            }
+        }
         let part_out = final_out.with_extension("part.mp4");
         let args = match build_optimize_video_args(
             &entry.source_path,
@@ -1291,14 +1730,31 @@ impl UiState {
         };
         let title = format!("{} ({})", entry.title, preset.tag());
         let target_fps = preset.target_fps();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_active = Arc::clone(&active);
         let (tx, rx) = mpsc::channel();
         self.optimize_rx = Some(rx);
+        self.optimize_cancel = Some(cancel);
+        self.optimize_worker_active = Some(active);
+        self.optimize_source_id = Some(entry.id);
         self.optimize_running = true;
         thread::spawn(move || {
-            let res = run_optimize_ffmpeg(&ffmpeg_exe, &args, &part_out, &final_out)
-                .map(|()| (title, final_out, target_fps));
+            let res =
+                run_optimize_ffmpeg(&ffmpeg_exe, &args, &part_out, &final_out, &worker_cancel)
+                    .map(|()| (title, final_out, target_fps));
+            worker_active.store(false, Ordering::Release);
             let _ = tx.send(res);
         });
+    }
+
+    fn clear_optimize_state(&mut self) {
+        self.optimize_rx = None;
+        self.optimize_cancel = None;
+        self.optimize_worker_active = None;
+        self.optimize_source_id = None;
+        self.optimize_running = false;
     }
 
     pub fn poll_optimize_progress(&mut self) {
@@ -1307,8 +1763,18 @@ impl UiState {
         };
         match rx.try_recv() {
             Ok(Ok((title, out_path, target_fps))) => {
-                self.optimize_rx = None;
-                self.optimize_running = false;
+                let source_removed = self
+                    .optimize_source_id
+                    .as_deref()
+                    .is_some_and(|src_id| self.library.get(src_id).is_none());
+                self.clear_optimize_state();
+                if source_removed {
+                    let managed_dir = self.paths.cache_dir.join("optimized");
+                    if out_path.parent() == Some(managed_dir.as_path()) {
+                        let _ = std::fs::remove_file(&out_path);
+                    }
+                    return;
+                }
                 match self.library.import_media_file(&out_path, None) {
                     Ok(imported) => {
                         if let Some(slot) = self.library.get_mut(&imported.id) {
@@ -1331,8 +1797,14 @@ impl UiState {
                 }
             }
             Ok(Err(reason)) => {
-                self.optimize_rx = None;
-                self.optimize_running = false;
+                let source_removed = self
+                    .optimize_source_id
+                    .as_deref()
+                    .is_some_and(|src_id| self.library.get(src_id).is_none());
+                self.clear_optimize_state();
+                if source_removed && reason == "cancelled" {
+                    return;
+                }
                 let msg = self
                     .catalog
                     .t_args("library.optimize_failed", &[("reason", &reason)]);
@@ -1340,8 +1812,7 @@ impl UiState {
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.optimize_rx = None;
-                self.optimize_running = false;
+                self.clear_optimize_state();
                 let msg = self
                     .catalog
                     .t_args("library.optimize_failed", &[("reason", "worker exited")]);
@@ -1372,6 +1843,7 @@ impl UiState {
             .retain(|(id, _)| !video_ids.contains(id));
         for id in &video_ids {
             self.thumb_errors.remove(id);
+            self.meta_probed_ids.remove(id);
         }
         self.backfill_thumbnails();
     }
@@ -1384,6 +1856,15 @@ impl UiState {
         if let Some(ref cancel) = self.addon_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(ref cancel) = self.optimize_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(ref cancel) = self.thumb_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        self.update_check_rx = None;
+        self.update_check_running = false;
+        self.boost_meta_rx = None;
         let deadline = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < deadline {
             let boost_busy = self
@@ -1394,7 +1875,15 @@ impl UiState {
                 .addon_worker_active
                 .as_ref()
                 .is_some_and(|f| f.load(Ordering::Acquire));
-            if !boost_busy && !addon_busy && !self.thumb_running && !self.optimize_running {
+            let optimize_busy = self
+                .optimize_worker_active
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire));
+            let thumb_busy = self
+                .thumb_worker_active
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire));
+            if !boost_busy && !addon_busy && !optimize_busy && !thumb_busy {
                 break;
             }
             self.poll_thumbnails();
@@ -1441,15 +1930,32 @@ impl UiState {
             .get(idx)
             .cloned()
             .ok_or_else(|| self.catalog.t("addons.invalid_index").to_string())?;
-        if !chosen_exe.is_file() {
+        let meta = std::fs::metadata(chosen_exe)
+            .map_err(|_| self.catalog.t("addons.file_missing").to_string())?;
+        if !meta.is_file() || meta.len() == 0 {
             return Err(self.catalog.t("addons.file_missing").to_string());
         }
         let file_name = chosen_exe
             .file_name()
             .ok_or_else(|| self.catalog.t("addons.invalid_filename").to_string())?;
+        if !file_name
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&spec.system_exe_name)
+        {
+            return Err(self.catalog.t("addons.invalid_filename").to_string());
+        }
         let dest_dir = self.paths.addons_dir.join(&spec.id);
         std::fs::create_dir_all(&dest_dir).map_err(|err| err.to_string())?;
-        std::fs::copy(chosen_exe, dest_dir.join(file_name)).map_err(|err| err.to_string())?;
+        let final_exe = dest_dir.join(&spec.system_exe_name);
+        let part_exe = dest_dir.join(format!("{}.part", spec.system_exe_name));
+        std::fs::copy(chosen_exe, &part_exe).map_err(|err| {
+            let _ = std::fs::remove_file(&part_exe);
+            err.to_string()
+        })?;
+        std::fs::rename(&part_exe, &final_exe).map_err(|err| {
+            let _ = std::fs::remove_file(&part_exe);
+            err.to_string()
+        })?;
 
         if spec.kind == AddonKind::Ffmpeg {
             if let Some(parent) = chosen_exe.parent() {
@@ -1469,7 +1975,8 @@ impl UiState {
     }
 
     pub fn start_addon_setup(&mut self, force_all: bool) {
-        if self.addon_running {
+        if self.is_addon_worker_busy() {
+            self.set_status(self.catalog.t("addons.worker_busy").to_string(), false);
             return;
         }
         let targets: Vec<(AddonSpec, Option<ResolvedReleaseAsset>)> = self
@@ -2013,31 +2520,151 @@ impl UiState {
         Ok(())
     }
 
+    pub fn save_update_repo(&mut self) -> Result<(), String> {
+        let trimmed = self.update_repo_draft.trim();
+        let normalized = if trimmed.is_empty() {
+            None
+        } else {
+            match validate_github_repo_slug(trimmed) {
+                Ok(slug) => Some(slug),
+                Err(_) => {
+                    let msg = self
+                        .catalog
+                        .t("diagnostics.updates_repo_invalid")
+                        .to_string();
+                    self.set_status(msg.clone(), true);
+                    return Err(msg);
+                }
+            }
+        };
+        if self.config_locked {
+            let msg = self
+                .catalog
+                .t_args("error.state_file_locked", &[("file", "config.toml")]);
+            self.set_status(msg.clone(), true);
+            return Err(msg);
+        }
+        let mut candidate = self.config.clone();
+        candidate.general.update_repo = normalized.clone();
+        if let Err(err) = save_config(&self.paths.config_file, &candidate) {
+            let msg = err.to_string();
+            self.set_status(msg.clone(), true);
+            return Err(msg);
+        }
+        self.config = candidate;
+        self.update_repo_draft = normalized.unwrap_or_default();
+        self.set_status(self.catalog.t("settings.saved").to_string(), false);
+        Ok(())
+    }
+
+    pub fn configured_update_repo(&self) -> Option<String> {
+        self.config
+            .general
+            .update_repo
+            .as_deref()
+            .and_then(|s| validate_github_repo_slug(s).ok())
+            .or_else(|| RELEASE_REPO_URL.and_then(|s| validate_github_repo_slug(s).ok()))
+    }
+
     pub fn check_updates_now(&mut self) {
-        if RELEASE_REPO_URL.is_none() {
-            self.set_status(
-                self.catalog
-                    .t("diagnostics.updates_unconfigured")
-                    .to_string(),
-                false,
-            );
+        if self.update_check_running {
+            return;
+        }
+        let Some(repo) = self.configured_update_repo() else {
+            let msg = self
+                .catalog
+                .t("diagnostics.updates_unconfigured")
+                .to_string();
+            self.update_check_message = Some(msg.clone());
+            self.update_check_is_error = false;
+            self.set_status(msg, false);
+            return;
+        };
+        let checking = self
+            .catalog
+            .t_args("diagnostics.updates_checking", &[("repo", &repo)]);
+        self.update_check_message = Some(checking.clone());
+        self.update_check_is_error = false;
+        self.update_check_running = true;
+        self.set_status(checking, false);
+        let (tx, rx) = mpsc::channel();
+        self.update_check_rx = Some(rx);
+        thread::spawn(move || {
+            let res =
+                check_github_updates_live(&repo, vela_core::VERSION).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn poll_update_check(&mut self) {
+        let Some(ref rx) = self.update_check_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(res)) => {
+                self.update_check_rx = None;
+                self.update_check_running = false;
+                let msg = if res.update_available {
+                    self.catalog.t_args(
+                        "diagnostics.updates_available",
+                        &[
+                            ("latest", &res.latest_tag),
+                            ("current", &res.current_version),
+                            ("url", &res.html_url),
+                        ],
+                    )
+                } else {
+                    self.catalog.t_args(
+                        "diagnostics.updates_up_to_date",
+                        &[
+                            ("current", &res.current_version),
+                            ("latest", &res.latest_tag),
+                        ],
+                    )
+                };
+                self.update_check_message = Some(msg.clone());
+                self.update_check_is_error = false;
+                self.set_status(msg, false);
+            }
+            Ok(Err(reason)) => {
+                self.update_check_rx = None;
+                self.update_check_running = false;
+                let msg = self
+                    .catalog
+                    .t_args("diagnostics.updates_failed", &[("reason", &reason)]);
+                self.update_check_message = Some(msg.clone());
+                self.update_check_is_error = true;
+                self.set_status(msg, true);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.update_check_rx = None;
+                self.update_check_running = false;
+                let msg = self
+                    .catalog
+                    .t("diagnostics.updates_worker_disconnected")
+                    .to_string();
+                self.update_check_message = Some(msg.clone());
+                self.update_check_is_error = true;
+                self.set_status(msg, true);
+            }
         }
     }
 
     pub fn restore_windows_wallpaper(&mut self) {
-        match self.ipc.send(&IpcRequest::RestoreDefaultWallpaper) {
-            Ok(IpcResponse::Error { message, .. }) => {
-                self.daemon_connected = true;
-                self.set_status(message, true);
-            }
-            Ok(_) => {
+        match map_ipc_ack(self.ipc.send(&IpcRequest::RestoreDefaultWallpaper)) {
+            IpcAckOutcome::Ok => {
                 self.daemon_connected = true;
                 self.set_status(
                     self.catalog.t("diagnostics.restore_wallpaper").to_string(),
                     false,
                 );
             }
-            Err(_) => {
+            IpcAckOutcome::Rejected(reason) => {
+                self.daemon_connected = true;
+                self.set_status(reason, true);
+            }
+            IpcAckOutcome::Offline(_) => {
                 self.daemon_connected = false;
                 self.set_status(
                     self.catalog.t("diagnostics.restore_offline").to_string(),
@@ -2045,6 +2672,24 @@ impl UiState {
                 );
             }
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IpcAckOutcome {
+    Ok,
+    Rejected(String),
+    Offline(String),
+}
+
+fn map_ipc_ack(result: Result<IpcResponse, String>) -> IpcAckOutcome {
+    match result {
+        Ok(IpcResponse::Ack) => IpcAckOutcome::Ok,
+        Ok(IpcResponse::Error { code, message }) => {
+            IpcAckOutcome::Rejected(format!("{code}: {message}"))
+        }
+        Ok(other) => IpcAckOutcome::Rejected(format!("unexpected IPC response: {other:?}")),
+        Err(err) => IpcAckOutcome::Offline(err),
     }
 }
 
@@ -2727,6 +3372,9 @@ mod tests {
             sharpness: 0.0,
             fit_mode: FitMode::Fill,
             default_fps: 60,
+            width: None,
+            height: None,
+            file_size_bytes: None,
             missing: false,
         };
         state.library.upsert(entry);
@@ -2736,6 +3384,9 @@ mod tests {
             preview_path: None,
             source_path: src.clone(),
             fps: None,
+            width: None,
+            height: None,
+            file_size_bytes: None,
             ffmpeg_missing: false,
             failed: true,
             error: Some("bad image".to_string()),
@@ -2822,6 +3473,904 @@ mod tests {
             None
         );
 
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn qa_v11_r2_cleanup_parts_remove_entry_playlist_refs_and_optimize_guards() {
+        let paths = temp_paths("qa_v11_r2");
+        let opt_dir = paths.cache_dir.join("optimized");
+        fs::create_dir_all(&opt_dir).unwrap();
+        let stale_part = opt_dir.join("clip_1080p30.part.mp4");
+        let keep_mp4 = opt_dir.join("clip_1080p30.mp4");
+        fs::write(&stale_part, b"partial").unwrap();
+        fs::write(&keep_mp4, b"complete").unwrap();
+        cleanup_stale_optimize_parts(&opt_dir);
+        assert!(!stale_part.exists());
+        assert!(keep_mp4.is_file());
+
+        let media = paths.base_dir.join("clip.mp4");
+        fs::write(&media, b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isom").unwrap();
+        let mut state = UiState::new_with_paths(paths.clone());
+        assert_eq!(state.import_paths(std::slice::from_ref(&media)), 1);
+        let id = state.library.entries[0].id.clone();
+        state
+            .playlist_store
+            .playlists
+            .push(vela_core::playlist::Playlist {
+                id: "pl-1".to_string(),
+                name: "Main".to_string(),
+                entry_ids: vec![id.clone()],
+                interval: vela_core::playlist::RotationInterval::Every1h,
+                shuffle: false,
+                schedules: vec![vela_core::playlist::ScheduleRule {
+                    label: "Day".to_string(),
+                    start_minute: 0,
+                    end_minute: 60,
+                    entry_ids: vec![id.clone()],
+                    days_of_week: Vec::new(),
+                }],
+            });
+        state
+            .playlist_store
+            .assignments
+            .push(vela_core::playlist::MonitorAssignment {
+                monitor_name: "DISPLAY1".to_string(),
+                mode: DisplayMode::PerMonitor,
+                playlist_id: None,
+                entry_id: Some(id.clone()),
+            });
+        state.remove_entry(&id);
+        assert!(state.playlist_store.playlists[0].entry_ids.is_empty());
+        assert!(state.playlist_store.playlists[0].schedules.is_empty());
+        assert!(state.playlist_store.assignments.is_empty());
+
+        // Double-click guard & disconnected optimize worker recovery.
+        state.optimize_running = true;
+        state.start_optimize_copy();
+        assert!(state.optimize_rx.is_none());
+
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        state.optimize_rx = Some(rx);
+        state.optimize_cancel = Some(Arc::new(AtomicBool::new(false)));
+        state.optimize_worker_active = Some(Arc::new(AtomicBool::new(true)));
+        state.poll_optimize_progress();
+        assert!(!state.optimize_running);
+        assert!(state.optimize_rx.is_none());
+        assert!(state.optimize_cancel.is_none());
+        assert!(state.optimize_worker_active.is_none());
+        assert!(state.status_is_error);
+
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn v11_r5_optimize_blocks_overlap_while_worker_active() {
+        let paths = temp_paths("v11_r5_opt_busy");
+        let mut state = UiState::new_with_paths(paths.clone());
+        let active = Arc::new(AtomicBool::new(true));
+        state.optimize_running = false;
+        state.optimize_worker_active = Some(Arc::clone(&active));
+        state.start_optimize_copy();
+        assert!(state.optimize_rx.is_none());
+        assert!(!state.optimize_running);
+        active.store(false, Ordering::Release);
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r02_settings_idempotency_preserves_all_non_form_config_fields() {
+        let paths = temp_paths("sl_r02_idem");
+        let mut cfg = Config::default();
+        cfg.graphics.cached_probe = Some(vela_core::config::CachedProbe {
+            resolved_backend: "dx12".to_string(),
+            adapter_name: "RTX 3060".to_string(),
+            vendor_id: 0x10DE,
+            device_id: 0x2504,
+            driver_info: "560.94".to_string(),
+            tier: vela_core::config::HardwareTier::High,
+        });
+        cfg.performance.hwaccel_mode = vela_core::config::HwAccelMode::D3d11va;
+        cfg.performance.video_backend = vela_core::config::VideoBackendMode::NativeMf;
+        cfg.storage.boost_cache_max_mb = 2048;
+        cfg.storage.addons_dir = "custom_tools".to_string();
+        cfg.storage.cache_dir = "custom_cache".to_string();
+        cfg.general.update_repo = Some("Owner/Repo".to_string());
+        cfg.general.check_updates = false;
+        cfg.general.language = Language::Vi;
+        cfg.general.theme = vela_core::config::UiTheme::Light;
+        cfg.general
+            .tray_hotkeys
+            .insert("pause".to_string(), "Ctrl+Alt+P".to_string());
+        cfg.taskbar.style = vela_core::config::TaskbarStyle::Clear;
+        cfg.taskbar.tint_color = [0, 0, 0];
+        cfg.taskbar.opacity = 0;
+        cfg.audio.master_volume = -0.0;
+        cfg.normalize();
+
+        let baseline = cfg.clone();
+        for _ in 0..10 {
+            let form = SettingsForm::from_config(&cfg);
+            form.apply_to_config(&mut cfg);
+            save_config(&paths.config_file, &cfg).unwrap();
+            cfg = load_config(&paths.config_file).unwrap();
+        }
+        assert_eq!(cfg, baseline);
+        assert_eq!(cfg.taskbar.tint_color, [0, 0, 0]);
+        assert_eq!(cfg.taskbar.opacity, 0);
+        assert_eq!(cfg.audio.master_volume.to_bits(), 0.0f32.to_bits());
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r02_quick_toggles_do_not_flush_unsaved_settings_drafts() {
+        let paths = temp_paths("sl_r02_drafts");
+        let mut state = UiState::new_with_paths(paths.clone());
+        state.settings.max_fps = 240;
+        state.settings.renderer = RendererBackend::Vulkan;
+        state.settings.hotkey_pause = "Ctrl+Banana".to_string();
+
+        state.set_theme(ThemeMode::Light);
+        state.set_language(Language::Vi);
+        state.set_check_updates(false);
+        state.set_auto_setup_addons(true);
+        state.update_repo_draft = "  GitTheFatRat/Vela  ".to_string();
+        state.save_update_repo().unwrap();
+
+        let disk = load_config(&paths.config_file).unwrap();
+        assert_eq!(disk.general.theme, vela_core::config::UiTheme::Light);
+        assert_eq!(disk.general.language, Language::Vi);
+        assert!(!disk.general.check_updates);
+        assert!(disk.storage.auto_setup_addons);
+        assert_eq!(
+            disk.general.update_repo.as_deref(),
+            Some("GitTheFatRat/Vela")
+        );
+        // Unsaved drafts from Performance / Graphics must NOT leak to disk.
+        assert_eq!(disk.performance.max_fps, 60);
+        assert_eq!(disk.graphics.renderer, RendererBackend::Auto);
+        assert_eq!(state.settings.max_fps, 240);
+        assert_eq!(state.settings.renderer, RendererBackend::Vulkan);
+        assert_eq!(state.settings.hotkey_pause, "Ctrl+Banana");
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r02_invalid_hotkey_and_readonly_save_preserve_previous_config() {
+        let paths = temp_paths("sl_r02_rollback");
+        let mut state = UiState::new_with_paths(paths.clone());
+        state.settings.hotkeys_enabled = true;
+        state.settings.hotkey_pause = "ctrl+alt+p".to_string();
+        state.save_settings();
+        assert_eq!(
+            state
+                .config
+                .general
+                .tray_hotkeys
+                .get("pause")
+                .map(String::as_str),
+            Some("Ctrl+Alt+P")
+        );
+        assert_eq!(state.settings.hotkey_pause, "Ctrl+Alt+P");
+
+        // Invalid hotkey must NOT overwrite disk or wipe previous pause hotkey.
+        state.settings.hotkey_pause = "Ctrl+Banana".to_string();
+        state.save_settings();
+        assert!(state.status_is_error);
+        let disk = load_config(&paths.config_file).unwrap();
+        assert_eq!(
+            disk.general.tray_hotkeys.get("pause").map(String::as_str),
+            Some("Ctrl+Alt+P")
+        );
+
+        // Fix invalid hotkey -> error clears and duplicate binding is also rejected.
+        state.settings.hotkey_pause = "Ctrl+Alt+P".to_string();
+        state.settings.hotkey_next = "ctrl+alt+p".to_string();
+        state.save_settings();
+        assert!(state.status_is_error);
+        assert_eq!(
+            load_config(&paths.config_file)
+                .unwrap()
+                .general
+                .tray_hotkeys
+                .get("pause")
+                .map(String::as_str),
+            Some("Ctrl+Alt+P")
+        );
+        state.settings.hotkey_next.clear();
+        state.settings.max_fps = 144;
+        state.save_settings();
+        assert!(!state.status_is_error);
+        assert_eq!(state.config.performance.max_fps, 144);
+
+        // Read-only config.toml must fail without mutating in-memory config.
+        let mut perm = fs::metadata(&paths.config_file).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&paths.config_file, perm).unwrap();
+        state.settings.max_fps = 240;
+        state.save_settings();
+        assert!(state.status_is_error);
+        assert_eq!(state.config.performance.max_fps, 144);
+        state.set_theme(ThemeMode::Light);
+        assert_eq!(state.config.general.theme, vela_core::config::UiTheme::Dark);
+        assert_eq!(state.theme, ThemeMode::Dark);
+        state.update_repo_draft = "Owner/NewRepo".to_string();
+        assert!(state.save_update_repo().is_err());
+        assert!(state.config.general.update_repo.is_none());
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut p2 = fs::metadata(&paths.config_file).unwrap().permissions();
+            p2.set_readonly(false);
+            let _ = fs::set_permissions(&paths.config_file, p2);
+        }
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r03_map_ipc_ack_distinguishes_ack_error_unexpected_and_offline() {
+        assert!(matches!(
+            map_ipc_ack(Ok(IpcResponse::Ack)),
+            IpcAckOutcome::Ok
+        ));
+        match map_ipc_ack(Ok(IpcResponse::Error {
+            code: "server_busy".to_string(),
+            message: "too many clients".to_string(),
+        })) {
+            IpcAckOutcome::Rejected(msg) => {
+                assert!(msg.contains("server_busy") && msg.contains("too many clients"));
+            }
+            _ => panic!("expected Rejected"),
+        }
+        assert!(matches!(
+            map_ipc_ack(Ok(IpcResponse::Pong)),
+            IpcAckOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            map_ipc_ack(Err("pipe offline".to_string())),
+            IpcAckOutcome::Offline(ref s) if s == "pipe offline"
+        ));
+    }
+
+    #[test]
+    fn sl_r05_engine_safe_mode_surfaced_and_cleared_on_recovery_or_offline() {
+        let paths = temp_paths("sl_r05_safe");
+        let mut state = UiState::new_with_paths(paths.clone());
+        assert!(!state.engine_safe_mode);
+
+        let safe = vela_core::ipc::EngineState {
+            safe_mode: true,
+            active_backend: String::new(),
+            ..Default::default()
+        };
+        state.apply_engine_state_response(Ok(IpcResponse::State(safe)));
+        assert!(state.daemon_connected);
+        assert!(state.engine_safe_mode);
+        assert!(state
+            .engine_error
+            .as_deref()
+            .is_some_and(|e| e.contains("safe_mode")));
+
+        let healthy = vela_core::ipc::EngineState {
+            safe_mode: false,
+            active_backend: "mf-d3d11-zerocopy".to_string(),
+            ..Default::default()
+        };
+        state.apply_engine_state_response(Ok(IpcResponse::State(healthy)));
+        assert!(!state.engine_safe_mode);
+        assert!(state.engine_error.is_none());
+
+        state.engine_safe_mode = true;
+        state.apply_engine_state_response(Err("offline".to_string()));
+        assert!(!state.daemon_connected);
+        assert!(!state.engine_safe_mode);
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r06_remove_active_entry_cleans_cache_playlists_keeps_user_file() {
+        let paths = temp_paths("sl_r06_remove");
+        let user_dir = paths.base_dir.join("user_media");
+        fs::create_dir_all(&user_dir).unwrap();
+        let src = user_dir.join("wall.png");
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+        fs::write(&src, png).unwrap();
+
+        let mut state = UiState::new_with_paths(paths.clone());
+        assert_eq!(state.import_paths(std::slice::from_ref(&src)), 1);
+        let id = state.library.entries[0].id.clone();
+        state.selected_entry_id = Some(id.clone());
+        state.active_entry_id = Some(id.clone());
+
+        let cache_dir = state.preview_cache_dir();
+        fs::create_dir_all(&cache_dir).unwrap();
+        let cached_thumb = cache_dir.join(format!("{}.jpg", safe_preview_stem(&id)));
+        fs::write(&cached_thumb, b"thumb").unwrap();
+
+        state.playlist_store = vela_core::playlist::PlaylistStore {
+            playlists: vec![vela_core::playlist::Playlist {
+                id: "pl1".to_string(),
+                name: "PL1".to_string(),
+                entry_ids: vec![id.clone()],
+                interval: vela_core::playlist::RotationInterval::Every15m,
+                shuffle: false,
+                schedules: vec![vela_core::playlist::ScheduleRule {
+                    label: "Day".to_string(),
+                    start_minute: 0,
+                    end_minute: 0,
+                    entry_ids: vec![id.clone()],
+                    days_of_week: Vec::new(),
+                }],
+            }],
+            assignments: vec![vela_core::playlist::MonitorAssignment {
+                monitor_name: r"\\.\DISPLAY1".to_string(),
+                mode: vela_core::config::DisplayMode::PerMonitor,
+                playlist_id: None,
+                entry_id: Some(id.clone()),
+            }],
+        };
+
+        state.remove_entry(&id);
+        assert!(state.library.get(&id).is_none());
+        assert!(state.selected_entry_id.is_none());
+        assert!(state.active_entry_id.is_none());
+        assert!(!cached_thumb.exists());
+        assert!(state.playlist_store.playlists[0].entry_ids.is_empty());
+        assert!(state.playlist_store.playlists[0].schedules.is_empty());
+        assert!(state.playlist_store.assignments.is_empty());
+        // User source file must remain untouched on disk.
+        assert_eq!(fs::read(&src).unwrap(), png);
+
+        // R05 #5 check: real Start engine error is not cleared by offline poll.
+        state.engine_error = Some("daemon exited early (exit code 2)".to_string());
+        state.apply_engine_state_response(Err("engine unavailable".to_string()));
+        assert_eq!(
+            state.engine_error.as_deref(),
+            Some("daemon exited early (exit code 2)")
+        );
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r07_removed_entry_orphan_thumb_cleaned_and_batch_b_images_backfilled() {
+        let paths = temp_paths("sl_r07_race");
+        let mut state = UiState::new_with_paths(paths.clone());
+        let cache_dir = state.preview_cache_dir();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // 1. Orphan thumbnail returned after remove_entry inside cache_dir must be deleted,
+        //    while an external .vela preview outside cache_dir must never be touched.
+        let orphan = cache_dir.join("removed-id.jpg");
+        fs::write(&orphan, b"orphan").unwrap();
+        let external_pkg = paths.base_dir.join("external.vela");
+        fs::create_dir_all(&external_pkg).unwrap();
+        let ext_preview = external_pkg.join("preview.png");
+        fs::write(&ext_preview, b"ext").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(ThumbnailResult {
+            id: "removed-id".to_string(),
+            preview_path: Some(orphan.clone()),
+            source_path: paths.base_dir.join("gone.mp4"),
+            fps: None,
+            width: None,
+            height: None,
+            file_size_bytes: None,
+            ffmpeg_missing: true,
+            failed: false,
+            error: None,
+        })
+        .unwrap();
+        tx.send(ThumbnailResult {
+            id: "removed-ext".to_string(),
+            preview_path: Some(ext_preview.clone()),
+            source_path: external_pkg.join("bg.png"),
+            fps: None,
+            width: None,
+            height: None,
+            file_size_bytes: None,
+            ffmpeg_missing: false,
+            failed: false,
+            error: None,
+        })
+        .unwrap();
+        drop(tx);
+        state.thumb_rx = Some(rx);
+        state.thumb_running = true;
+
+        // Add an unprobed image (simulating Batch B imported while ffmpeg was missing).
+        let img_src = paths.base_dir.join("batch_b.png");
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+        fs::write(&img_src, png).unwrap();
+        state.import_paths(&[img_src]);
+
+        state.poll_thumbnails();
+        assert!(!orphan.exists(), "orphan cached thumb must be deleted");
+        assert!(ext_preview.exists(), "external .vela preview must survive");
+        assert!(
+            state.thumb_running,
+            "Batch B image backfill must start even when thumb_ffmpeg_missing=true"
+        );
+        // Shutdown cancels thumbnail worker cleanly and clears quickly.
+        let started = Instant::now();
+        state.shutdown_background_workers();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r08_inspector_isolation_and_minus_zero_sanitize() {
+        let paths = temp_paths("sl_r08_inspector_iso");
+        let mut state = UiState::new_with_paths(paths.clone());
+        let a_file = paths.base_dir.join("alpha.mp4");
+        let b_file = paths.base_dir.join("beta.mp4");
+        let valid_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+        fs::write(&a_file, valid_mp4).unwrap();
+        fs::write(&b_file, valid_mp4).unwrap();
+        state.import_paths(&[a_file, b_file]);
+        assert_eq!(state.library.entries.len(), 2);
+        let id_a = state.library.entries[0].id.clone();
+        let id_b = state.library.entries[1].id.clone();
+
+        state.select_entry(&id_a);
+        state.inspector.title = "  Alpha Edited  ".to_string();
+        state.inspector.tags_text = " dark , , neon ".to_string();
+        state.inspector.favorite = true;
+        state.inspector.volume = -0.0;
+        state.inspector.brightness = -0.0;
+        state.inspector.sharpness = -0.0;
+        state.inspector.speed = f32::NAN;
+        state.inspector.contrast = f32::INFINITY;
+        state.inspector.saturation = 99.0;
+        state.inspector.fit_mode = FitMode::Fit;
+        state.commit_inspector();
+
+        let saved_a = state.library.get(&id_a).unwrap();
+        assert_eq!(saved_a.title, "Alpha Edited");
+        assert_eq!(saved_a.tags, vec!["dark", "neon"]);
+        assert!(saved_a.favorite);
+        assert_eq!(saved_a.volume, 0.0);
+        assert!(!saved_a.volume.is_sign_negative());
+        assert!(!saved_a.brightness.is_sign_negative());
+        assert!(!saved_a.sharpness.is_sign_negative());
+        assert_eq!(saved_a.speed, 1.0);
+        assert_eq!(saved_a.contrast, 1.0);
+        assert_eq!(saved_a.saturation, 2.0);
+        assert_eq!(saved_a.fit_mode, FitMode::Fit);
+
+        let reloaded = LibraryIndex::load(&state.library_index_path()).unwrap();
+        let reloaded_a = reloaded.get(&id_a).unwrap();
+        assert_eq!(reloaded_a.title, "Alpha Edited");
+        assert!(!reloaded_a.brightness.is_sign_negative());
+
+        state.select_entry(&id_b);
+        assert_eq!(
+            state.inspector.title,
+            state.library.get(&id_b).unwrap().title
+        );
+        assert_eq!(state.inspector.fit_mode, FitMode::Fill);
+        assert!(!state.inspector.favorite);
+        assert_eq!(state.inspector.saturation, 1.0);
+
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r08_speed_overdecode_warning_boundaries() {
+        use crate::pages::inspector::speed_overdecode_warning;
+
+        assert_eq!(
+            speed_overdecode_warning(PackageKind::Video, 60, 2.0, 0),
+            None,
+            "max_fps = 0 means unlimited and must not warn"
+        );
+        assert_eq!(
+            speed_overdecode_warning(PackageKind::Video, 60, 1.0, 60),
+            None
+        );
+        assert_eq!(
+            speed_overdecode_warning(PackageKind::Video, 60, 1.5, 60),
+            Some((90, 60))
+        );
+        assert_eq!(
+            speed_overdecode_warning(PackageKind::Video, 60, 2.0, 144),
+            None
+        );
+        assert_eq!(
+            speed_overdecode_warning(PackageKind::Video, 144, 2.0, 240),
+            Some((288, 240))
+        );
+        assert_eq!(
+            speed_overdecode_warning(PackageKind::Video, 0, 2.0, 30),
+            None
+        );
+        assert_eq!(
+            speed_overdecode_warning(PackageKind::Image, 60, 2.0, 30),
+            None
+        );
+        assert_eq!(
+            speed_overdecode_warning(PackageKind::Video, 60, f32::NAN, 30),
+            Some((60, 30))
+        );
+        assert_eq!(
+            speed_overdecode_warning(PackageKind::Video, 60, f32::INFINITY, 30),
+            Some((60, 30))
+        );
+        assert_eq!(
+            speed_overdecode_warning(PackageKind::Video, 60, -5.0, 60),
+            None
+        );
+        assert_eq!(
+            speed_overdecode_warning(PackageKind::Video, 60, 999.0, 144),
+            None
+        );
+    }
+
+    #[test]
+    fn sl_r08_commit_optimized_file_preserves_existing_on_bad_part() {
+        let paths = temp_paths("sl_r08_commit_opt");
+        fs::create_dir_all(&paths.base_dir).unwrap();
+        let final_out = paths.base_dir.join("clip_opt_display60.mp4");
+        let part_out = paths.base_dir.join("clip_opt_display60.part.mp4");
+        let old_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42OLD!";
+        fs::write(&final_out, old_bytes).unwrap();
+
+        fs::write(&part_out, b"").unwrap();
+        assert!(commit_optimized_file(&part_out, &final_out).is_err());
+        assert!(!part_out.exists());
+        assert_eq!(fs::read(&final_out).unwrap(), old_bytes);
+
+        fs::write(&part_out, b"not an mp4 file at all").unwrap();
+        assert!(commit_optimized_file(&part_out, &final_out).is_err());
+        assert!(!part_out.exists());
+        assert_eq!(fs::read(&final_out).unwrap(), old_bytes);
+
+        let new_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomNEW!";
+        fs::write(&part_out, new_bytes).unwrap();
+        assert!(commit_optimized_file(&part_out, &final_out).is_ok());
+        assert!(!part_out.exists());
+        assert_eq!(fs::read(&final_out).unwrap(), new_bytes);
+        let bak = final_out.with_extension(format!("bak.{}.mp4", std::process::id()));
+        assert!(!bak.exists());
+
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r08_stderr_tail_drainer_caps_large_single_line() {
+        let mut payload = vec![b'x'; 512 * 1024];
+        payload.extend_from_slice(b"FATAL_END");
+        let captured =
+            crate::thumbnails::spawn_stderr_tail_drainer(std::io::Cursor::new(payload), 256 * 1024)
+                .join()
+                .unwrap();
+        assert_eq!(captured.len(), 256 * 1024);
+        assert!(captured.ends_with(b"FATAL_END"));
+        let formatted = format_stderr_tail(&captured);
+        assert!(!formatted.is_empty());
+        assert!(formatted.len() <= 240);
+    }
+
+    #[test]
+    fn sl_r08_optimize_remove_source_cancels_and_discards_without_resurrection() {
+        let paths = temp_paths("sl_r08_opt_race");
+        let mut state = UiState::new_with_paths(paths.clone());
+        let a_file = paths.base_dir.join("src_a.mp4");
+        let b_file = paths.base_dir.join("src_b.mp4");
+        let valid_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+        fs::write(&a_file, valid_mp4).unwrap();
+        fs::write(&b_file, valid_mp4).unwrap();
+        state.import_paths(&[a_file, b_file]);
+        let id_a = state.library.entries[0].id.clone();
+        let id_b = state.library.entries[1].id.clone();
+
+        let opt_dir = paths.cache_dir.join("optimized");
+        fs::create_dir_all(&opt_dir).unwrap();
+        let managed_out = opt_dir.join("src_a_opt_display60.mp4");
+        fs::write(&managed_out, valid_mp4).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        state.optimize_rx = Some(rx);
+        state.optimize_cancel = Some(Arc::clone(&cancel));
+        state.optimize_worker_active = Some(Arc::new(AtomicBool::new(false)));
+        state.optimize_source_id = Some(id_a.clone());
+        state.optimize_running = true;
+
+        // Removing an unrelated entry must not cancel the active optimize job.
+        state.remove_entry(&id_b);
+        assert!(!cancel.load(Ordering::Acquire));
+
+        // Removing the optimize source entry cancels the job and prevents resurrection.
+        state.remove_entry(&id_a);
+        assert!(cancel.load(Ordering::Acquire));
+        tx.send(Ok((
+            "A (opt_display60)".to_string(),
+            managed_out.clone(),
+            60,
+        )))
+        .unwrap();
+        state.poll_optimize_progress();
+        assert!(
+            !managed_out.exists(),
+            "managed orphan output must be removed"
+        );
+        assert!(state.library.entries.is_empty());
+        assert!(!state.optimize_running);
+        assert!(state.optimize_source_id.is_none());
+
+        // External output outside cache_dir/optimized must never be deleted on race.
+        let ext_out = paths.base_dir.join("external_keep.mp4");
+        fs::write(&ext_out, valid_mp4).unwrap();
+        let (tx2, rx2) = mpsc::channel();
+        state.optimize_rx = Some(rx2);
+        state.optimize_source_id = Some("deleted-id".to_string());
+        state.optimize_running = true;
+        tx2.send(Ok(("Ext".to_string(), ext_out.clone(), 60)))
+            .unwrap();
+        state.poll_optimize_progress();
+        assert!(ext_out.exists(), "external file must never be deleted");
+
+        // Cancelled error for a removed source stays quiet (no bogus error banner).
+        state.set_status(String::new(), false);
+        let (tx3, rx3) = mpsc::channel();
+        state.optimize_rx = Some(rx3);
+        state.optimize_source_id = Some("deleted-id".to_string());
+        state.optimize_running = true;
+        tx3.send(Err("cancelled".to_string())).unwrap();
+        state.poll_optimize_progress();
+        assert!(!state.status_is_error);
+
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r08_apply_offline_and_ipc_rejection_mapping() {
+        let paths = temp_paths("sl_r08_apply_ipc");
+        let mut state = UiState::new_with_paths(paths.clone());
+        let a_file = paths.base_dir.join("wall.mp4");
+        fs::write(&a_file, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom").unwrap();
+        state.import_paths(&[a_file]);
+        let id_a = state.library.entries[0].id.clone();
+        state.select_entry(&id_a);
+        state.inspector.sharpness = 0.75;
+        state.ipc = IpcClient::with_pipe_name(format!(
+            r"\\.\pipe\vela-sl-r08-missing-{}",
+            std::process::id()
+        ));
+
+        state.apply_selected_wallpaper();
+        assert!(!state.daemon_connected);
+        assert!(state.active_entry_id.is_none());
+        assert!(state.status_is_error);
+        assert_eq!(state.library.get(&id_a).unwrap().sharpness, 0.75);
+
+        assert_eq!(
+            map_ipc_ack(Ok(IpcResponse::Error {
+                code: "safe_mode".to_string(),
+                message: "safe mode active".to_string(),
+            })),
+            IpcAckOutcome::Rejected("safe_mode: safe mode active".to_string())
+        );
+        assert_eq!(
+            map_ipc_ack(Ok(IpcResponse::Error {
+                code: "server_busy".to_string(),
+                message: "busy".to_string(),
+            })),
+            IpcAckOutcome::Rejected("server_busy: busy".to_string())
+        );
+        assert_eq!(map_ipc_ack(Ok(IpcResponse::Ack)), IpcAckOutcome::Ok);
+
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r08_optimize_path_case_insensitive_and_display_zero_bounds() {
+        let out_dir = Path::new(r"C:\Cache\Optimized");
+        let long_stem = "A".repeat(100);
+        let src_upper = PathBuf::from(format!(r"C:\CACHE\OPTIMIZED\{long_stem}_OPT_DISPLAY60.mp4"));
+        let out = build_optimize_output_path(&src_upper, out_dir, OptimizePreset::MatchDisplay60);
+        assert!(
+            !out.to_string_lossy()
+                .eq_ignore_ascii_case(&src_upper.to_string_lossy()),
+            "expected collision guard to emit _copy.mp4, got {}",
+            out.display()
+        );
+        assert!(out.to_string_lossy().ends_with("_copy.mp4"));
+        let args_zero =
+            build_optimize_video_args(&src_upper, &out, OptimizePreset::MatchDisplay30, (0, 0))
+                .unwrap();
+        assert!(args_zero.iter().any(|a| a.contains("min(iw\\,2)")));
+    }
+
+    #[test]
+    fn sl_r08_ffmpeg_install_resets_thumb_ffmpeg_missing() {
+        let paths = temp_paths("sl_r08_ff_reset");
+        let mut state = UiState::new_with_paths(paths.clone());
+        let a_file = paths.base_dir.join("vid.mp4");
+        fs::write(&a_file, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom").unwrap();
+        state.import_paths(std::slice::from_ref(&a_file));
+        let id_a = state.library.entries[0].id.clone();
+
+        state.thumb_ffmpeg_missing = true;
+        state.failed_previews.insert((id_a.clone(), a_file));
+        state
+            .thumb_errors
+            .insert(id_a.clone(), "missing".to_string());
+        state.meta_probed_ids.insert(id_a.clone());
+
+        let fake_ff = paths.addons_dir.join("ffmpeg").join("ffmpeg.exe");
+        fs::create_dir_all(fake_ff.parent().unwrap()).unwrap();
+        fs::write(&fake_ff, b"MZ").unwrap();
+
+        state.refresh_addon_statuses();
+        assert!(!state.thumb_ffmpeg_missing);
+        assert!(state.failed_previews.is_empty());
+        assert!(!state.thumb_errors.contains_key(&id_a));
+        assert!(!state.meta_probed_ids.contains(&id_a));
+        state.shutdown_background_workers();
+
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r10_settings_hotkey_bare_key_and_corrupt_config_preserved() {
+        let paths = temp_paths("sl_r10_hk_cfg");
+        fs::create_dir_all(&paths.base_dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.general
+            .tray_hotkeys
+            .insert("pause".to_string(), "Ctrl+Banana".to_string());
+        save_config(&paths.config_file, &cfg).unwrap();
+
+        let mut state = UiState::new_with_paths(paths.clone());
+        assert!(state.settings.hotkeys_enabled);
+        assert_eq!(state.settings.hotkey_pause, "Ctrl+Banana");
+        assert!(state.settings.validate_hotkeys().is_err());
+
+        // Saving invalid hotkey (or bare key without modifier) must preserve disk config.
+        state.save_settings();
+        assert!(state.status_is_error);
+        let on_disk = load_config(&paths.config_file).unwrap();
+        assert_eq!(
+            on_disk
+                .general
+                .tray_hotkeys
+                .get("pause")
+                .map(String::as_str),
+            Some("Ctrl+Banana")
+        );
+
+        state.settings.hotkey_pause = "Space".to_string();
+        assert!(state.settings.validate_hotkeys().is_err());
+        state.save_settings();
+        assert!(state.status_is_error);
+
+        // Disabling hotkeys clears tray_hotkeys cleanly on save.
+        state.settings.hotkeys_enabled = false;
+        assert!(state.settings.validate_hotkeys().is_ok());
+        state.save_settings();
+        assert!(!state.status_is_error);
+        assert!(load_config(&paths.config_file)
+            .unwrap()
+            .general
+            .tray_hotkeys
+            .is_empty());
+
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r18_addon_worker_race_cancel_and_locate_edge_cases() {
+        let paths = temp_paths("sl_r18_addons");
+        let mut state = UiState::new_with_paths(paths.clone());
+
+        // 1. Seed existing working ffmpeg.exe and verify invalid locates preserve it untouched.
+        let orig_exe = paths.addons_dir.join("ffmpeg").join("ffmpeg.exe");
+        fs::create_dir_all(orig_exe.parent().unwrap()).unwrap();
+        fs::write(&orig_exe, b"WORKING_FFMPEG_V1").unwrap();
+
+        let empty_exe = paths.base_dir.join("ffmpeg.exe");
+        fs::write(&empty_exe, b"").unwrap();
+        assert!(state.locate_addon_exe(0, &empty_exe).is_err());
+        assert_eq!(fs::read(&orig_exe).unwrap(), b"WORKING_FFMPEG_V1");
+
+        let wrong_name = paths.base_dir.join("notepad.exe");
+        fs::write(&wrong_name, b"MZfake").unwrap();
+        assert!(state.locate_addon_exe(0, &wrong_name).is_err());
+        assert_eq!(fs::read(&orig_exe).unwrap(), b"WORKING_FFMPEG_V1");
+
+        assert!(state
+            .locate_addon_exe(0, &paths.base_dir.join("missing.exe"))
+            .is_err());
+        assert_eq!(fs::read(&orig_exe).unwrap(), b"WORKING_FFMPEG_V1");
+
+        // 2. Valid ffmpeg.exe in Vietnamese / % / [2026] / & / ' directory commits atomically.
+        let vn_dir = paths.base_dir.join("Hình nền & 100% [2026] 'test'");
+        fs::create_dir_all(&vn_dir).unwrap();
+        let vn_exe = vn_dir.join("ffmpeg.exe");
+        fs::write(&vn_exe, b"WORKING_FFMPEG_V2").unwrap();
+        assert!(state.locate_addon_exe(0, &vn_exe).is_ok());
+        assert_eq!(fs::read(&orig_exe).unwrap(), b"WORKING_FFMPEG_V2");
+        assert!(!paths
+            .addons_dir
+            .join("ffmpeg")
+            .join("ffmpeg.exe.part")
+            .exists());
+
+        // 3. start_addon_setup must refuse spawning a second worker while old worker flag is still active
+        //    even after cancel_addon_setup cleared addon_running/addon_rx.
+        let active_flag = Arc::new(AtomicBool::new(true));
+        state.addon_worker_active = Some(Arc::clone(&active_flag));
+        state.thumb_ffmpeg_missing = true;
+        state.cancel_addon_setup();
+        assert!(!state.addon_running);
+        assert!(state.thumb_ffmpeg_missing);
+        assert_eq!(state.addon_setup_status, Some(AddonProgress::Cancelled));
+
+        state.start_addon_setup(true);
+        assert!(
+            !state.addon_running,
+            "start_addon_setup must respect addon_worker_active"
+        );
+        assert!(state.addon_rx.is_none());
+
+        active_flag.store(false, Ordering::Release);
+        state.shutdown_background_workers();
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn sl_r19_ui_instance_lock_and_dirty_update_repo_guards() {
+        let paths = temp_paths("sl_r19_lock_repo");
+        let lock_path = paths.base_dir.join("vela-ui.lock");
+
+        let lock1 = try_acquire_ui_instance_lock(&lock_path)
+            .unwrap()
+            .expect("first lock should succeed");
+        assert!(
+            try_acquire_ui_instance_lock(&lock_path).unwrap().is_none(),
+            "second concurrent lock must return None"
+        );
+        drop(lock1);
+        let lock3 = try_acquire_ui_instance_lock(&lock_path)
+            .unwrap()
+            .expect("lock after drop should succeed");
+        drop(lock3);
+
+        let mut state = UiState::new_with_paths(paths.clone());
+        for bad_repo in ["../a", "a/b?x=1", "a b/c", "https://github.com/a/b"] {
+            state.update_repo_draft = bad_repo.to_string();
+            assert!(
+                state.save_update_repo().is_err(),
+                "dirty repo should be rejected: {bad_repo}"
+            );
+            state.config.general.update_repo = Some(bad_repo.to_string());
+            assert_eq!(
+                state.configured_update_repo(),
+                None,
+                "configured_update_repo must reject dirty slug: {bad_repo}"
+            );
+        }
+
+        // Shutdown cleanly detaches update/meta receivers and clears running flags.
+        let (_utx, urx) = mpsc::channel();
+        let (_mtx, mrx) = mpsc::channel();
+        state.update_check_rx = Some(urx);
+        state.update_check_running = true;
+        state.boost_meta_rx = Some(mrx);
+        state.shutdown_background_workers();
+        assert!(state.update_check_rx.is_none());
+        assert!(!state.update_check_running);
+        assert!(state.boost_meta_rx.is_none());
+
+        // Same-source optimize refusal must be localized in VI mode.
+        state.set_language(Language::Vi);
+        assert_eq!(
+            state.catalog.t("library.optimize_same_file"),
+            "Không thể ghi đè trực tiếp lên tệp video gốc."
+        );
         let _ = fs::remove_dir_all(&paths.base_dir);
     }
 }

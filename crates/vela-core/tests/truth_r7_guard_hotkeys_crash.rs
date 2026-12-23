@@ -55,18 +55,17 @@ fn truth_r7_adaptive_fps_occlusion_fps_dropped_and_60hz_hardcoded() {
 
 #[test]
 fn truth_r7_session_lock_wts_and_tray_hotkeys_not_wired() {
-    let en = read_src("locales/en.toml");
-    let vi = read_src("locales/vi.toml");
+    let tray = read_src("crates/vela-engine/src/platform/windows/tray.rs");
+    let guard = read_src("crates/vela-engine/src/guard.rs");
     let settings = read_src("crates/vela-ui/src/pages/settings.rs");
     assert!(
-        settings.contains("settings.performance.v1_scope_note")
-            && en.contains(
-                "Global tray hotkeys and Win+L session-lock pause are not supported in v1.0"
-            )
-            && vi.contains(
-                "Phím tắt khay hệ thống và tạm dừng khi khóa máy Win+L chưa hỗ trợ ở v1.0"
-            ),
-        "TRUTH-019: v1.0 UI must honestly disclose tray hotkeys and Win+L pause are unsupported"
+        tray.contains("WTSRegisterSessionNotification")
+            && tray.contains("WM_WTSSESSION_CHANGE")
+            && tray.contains("WM_HOTKEY")
+            && guard.contains("pub struct LockPauseState")
+            && settings.contains("settings.hotkeys.title")
+            && settings.contains("settings.performance.pause_on_lock"),
+        "TRUTH-019: v1.1 must wire RegisterHotKey/WM_HOTKEY and WTS session lock pause"
     );
 }
 

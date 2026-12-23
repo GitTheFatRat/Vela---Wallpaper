@@ -10,13 +10,12 @@ use vela_core::config::{
     load_config, Config, DisplayMode, HwAccelMode, RendererBackend, VideoBackendMode,
 };
 use vela_core::ipc::{
-    read_frame, write_frame, EngineState, IpcRequest, IpcResponse, PlaybackParams,
-    DEFAULT_PIPE_NAME,
+    write_frame, EngineState, IpcRequest, IpcResponse, PlaybackParams, DEFAULT_PIPE_NAME,
 };
 use vela_core::library::{detect_package_kind, LibraryIndex};
-use vela_core::package::PackageKind;
+use vela_core::package::{read_and_validate_wgsl_file, PackageKind};
 use vela_core::paths::resolve_app_paths_with_config;
-use vela_core::playlist::{next_index, resolve_active_wallpaper_filtered, PlaylistStore};
+use vela_core::playlist::{active_valid_pool_with_schedule, next_index, PlaylistStore};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
@@ -29,6 +28,7 @@ use crate::crash_guard::{
 };
 use crate::guard::{
     evaluate_guard, resolve_pause_mode, EffectivePauseMode, GuardDecision, GuardInputs,
+    LockPauseState, LockReconcile,
 };
 use crate::media::image::{decode_image_file, AnimatedImage, FrameScheduler};
 use crate::media::native_video::{
@@ -37,13 +37,15 @@ use crate::media::native_video::{
 };
 use crate::media::playback::{clamp_speed, compute_video_frame_interval, PostProcessParams};
 use crate::media::video::{
-    clamp_video_dimensions, format_ffmpeg_backend_label, probe_video_info_ex, DecodeWorker,
-    FfmpegPipeDecoder, VideoPixelFormat, DEFAULT_RING_BUFFER_CAPACITY,
+    clamp_video_dimensions, compute_video_retry_backoff, format_ffmpeg_backend_label,
+    probe_video_info_ex, DecodeWorker, FfmpegPipeDecoder, VideoPixelFormat,
+    DEFAULT_RING_BUFFER_CAPACITY,
 };
 use crate::platform::desktop::{
     plan_monitor_sync, replace_guards, should_reattach, AttachedWindowGuard, DesktopBackend,
     DesktopTarget, ReattachTrigger,
 };
+use crate::platform::windows::audio::{AudioPlaybackGuard, AudioSharedState};
 use crate::platform::windows::d3d11_mf::{query_adapter_vram_mb, D3d11WallpaperHost, MfError};
 use crate::platform::windows::pipe::{NamedPipeHandle, SingleInstanceGuard};
 use crate::platform::windows::power::query_power_status;
@@ -54,14 +56,16 @@ use crate::platform::windows::system_guard::{
 };
 use crate::platform::windows::taskbar::TaskbarCreatedWatcher;
 use crate::platform::windows::taskbar_accent::{
-    restore_all_taskbars, sync_taskbar_config, TaskbarGuard,
+    reapply_taskbar_accent, restore_all_taskbars, sync_taskbar_config, TaskbarGuard,
 };
-use crate::platform::windows::tray::{set_tray_language, take_display_changed, SystemTrayGuard};
+use crate::platform::windows::tray::{
+    set_tray_language, take_display_changed, update_tray_hotkeys, SystemTrayGuard,
+};
 use crate::platform::windows::wallpaper::{
     backup_original_wallpaper_once, restore_original_wallpaper, Win32WallpaperBackend,
 };
 use crate::platform::windows::workerw::{
-    local_minute_of_day, primary_monitor_refresh_hz, Win32DesktopBackend,
+    local_clock_minute_and_weekday, primary_monitor_refresh_hz, Win32DesktopBackend,
 };
 use crate::renderer::post_renderer::MediaGpuRenderer;
 use crate::shell::StartupManager;
@@ -78,6 +82,13 @@ pub enum SleepMediaKind {
     AnimatedImage,
     Video,
     Shader,
+}
+
+/// Exponential backoff for Explorer-restart / missing-`WorkerW` reattach retries (`500ms..=5s`).
+pub fn compute_reattach_backoff(consecutive_failures: u32) -> Duration {
+    let exp = consecutive_failures.min(4);
+    let ms = (500u64).saturating_mul(1u64 << exp).min(5_000);
+    Duration::from_millis(ms)
 }
 
 /// Returns true only when video playback should draw a new frame or apply dirty params.
@@ -135,6 +146,9 @@ pub enum DaemonCmd {
         params: Option<PlaybackParams>,
     },
     SetPaused(bool),
+    SetMuted(bool),
+    SetMasterVolume(f32),
+    SessionLocked(bool),
     SetSharpness(f32),
     UpdatePlaybackParams(PlaybackParams),
     NextWallpaper,
@@ -160,50 +174,62 @@ pub fn minute_of_day_from_utc_secs(utc_secs: u64, offset_minutes: i32) -> u16 {
     (utc_min + offset_minutes).rem_euclid(1440) as u16
 }
 
-fn current_minute_of_day() -> u16 {
-    local_minute_of_day()
-}
-
+#[cfg(test)]
 fn resolve_next_playlist_wallpaper(
     store: &PlaylistStore,
     library: &LibraryIndex,
     now_minutes: u16,
     current_index: &mut usize,
 ) -> Option<(String, PathBuf)> {
-    resolve_next_playlist_wallpaper_with_seed(
+    let (_, weekday) = local_clock_minute_and_weekday();
+    resolve_next_playlist_wallpaper_at(
         store,
         library,
         now_minutes,
+        weekday,
         current_index,
         next_shuffle_seed(),
     )
 }
 
-fn resolve_next_playlist_wallpaper_with_seed(
+fn resolve_next_playlist_wallpaper_at(
     store: &PlaylistStore,
     library: &LibraryIndex,
     now_minutes: u16,
+    weekday_sun0: u8,
     current_index: &mut usize,
     shuffle_seed: u64,
 ) -> Option<(String, PathBuf)> {
     for playlist in &store.playlists {
-        let pool_len = playlist
-            .schedules
-            .iter()
-            .find(|r| r.matches_minute(now_minutes) && !r.entry_ids.is_empty())
-            .map(|r| r.entry_ids.len())
-            .unwrap_or(playlist.entry_ids.len());
-        let Some(next_idx) = next_index(pool_len, *current_index, playlist.shuffle, shuffle_seed)
+        let (_, valid) =
+            active_valid_pool_with_schedule(playlist, now_minutes, weekday_sun0, library);
+        let Some(next_idx) =
+            next_index(valid.len(), *current_index, playlist.shuffle, shuffle_seed)
         else {
             continue;
         };
-        if let Some(entry_id) =
-            resolve_active_wallpaper_filtered(playlist, now_minutes, next_idx, library)
-        {
+        if let Some(entry_id) = valid.get(next_idx).copied() {
             if let Some(entry) = library.get(entry_id) {
                 *current_index = next_idx;
                 return Some((entry.id.clone(), entry.source_path.clone()));
             }
+        }
+    }
+    None
+}
+
+fn select_active_playlist_and_schedule<'a>(
+    store: &'a PlaylistStore,
+    library: &LibraryIndex,
+    now_minutes: u16,
+    weekday_sun0: u8,
+) -> Option<(&'a vela_core::playlist::Playlist, Option<String>)> {
+    for pl in &store.playlists {
+        let (label, valid) =
+            active_valid_pool_with_schedule(pl, now_minutes, weekday_sun0, library);
+        if !valid.is_empty() {
+            let key = label.map(|lbl| format!("{}::{lbl}", pl.id));
+            return Some((pl, key));
         }
     }
     None
@@ -243,6 +269,151 @@ pub fn handle_ipc_request(
     handle_ipc_request_at(req, shared, cmd_tx, shutdown_flag, None)
 }
 
+fn normalize_unit_f32(value: f32, default_val: f32) -> f32 {
+    let v = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        default_val
+    };
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+fn ipc_err(code: &str, message: impl Into<String>) -> (IpcResponse, bool) {
+    (
+        IpcResponse::Error {
+            code: code.to_string(),
+            message: message.into(),
+        },
+        false,
+    )
+}
+
+fn handle_set_active_wallpaper(
+    entry_id: String,
+    source_path: String,
+    params: Option<PlaybackParams>,
+    shared: &Mutex<EngineState>,
+    cmd_tx: &Sender<DaemonCmd>,
+) -> (IpcResponse, bool) {
+    let trimmed = source_path.trim();
+    let path = PathBuf::from(trimmed);
+    if trimmed.is_empty() || !path.is_file() {
+        return ipc_err(
+            "invalid_source",
+            format!("wallpaper source missing or empty: '{trimmed}'"),
+        );
+    }
+    let Some(kind) = detect_package_kind(&path) else {
+        return ipc_err(
+            "unsupported_format",
+            format!("unsupported wallpaper extension: '{trimmed}'"),
+        );
+    };
+    if kind == PackageKind::Shader {
+        if let Err(err) = read_and_validate_wgsl_file(&path) {
+            return ipc_err("invalid_shader", err.to_string());
+        }
+    }
+    let Ok(mut s) = shared.lock() else {
+        return ipc_err("internal_error", "engine state lock unavailable");
+    };
+    if s.safe_mode {
+        return ipc_err(
+            "safe_mode",
+            "safe mode active; wallpaper activation blocked",
+        );
+    }
+    if cmd_tx
+        .send(DaemonCmd::SetActiveWallpaper {
+            entry_id: entry_id.clone(),
+            source_path: path,
+            params: params.map(PlaybackParams::sanitized),
+        })
+        .is_err()
+    {
+        return ipc_err("shutting_down", "engine daemon is shutting down");
+    }
+    s.active_wallpapers = vec![entry_id];
+    s.paused = false;
+    (IpcResponse::Ack, false)
+}
+
+fn handle_restore_default_wallpaper(
+    shared: &Mutex<EngineState>,
+    cmd_tx: &Sender<DaemonCmd>,
+    base_dir: Option<&Path>,
+) -> (IpcResponse, bool) {
+    if let Some(dir) = base_dir {
+        let backup = dir.join("original_wallpaper.txt");
+        if !backup.is_file() {
+            return ipc_err("no_backup", "original wallpaper backup file not found");
+        }
+    }
+    let Ok(mut s) = shared.lock() else {
+        return ipc_err("internal_error", "engine state lock unavailable");
+    };
+    if cmd_tx.send(DaemonCmd::RestoreDefaultWallpaper).is_err() {
+        return ipc_err("shutting_down", "engine daemon is shutting down");
+    }
+    s.active_wallpapers.clear();
+    (IpcResponse::Ack, false)
+}
+
+fn send_cmd_locked<F>(
+    shared: &Mutex<EngineState>,
+    cmd_tx: &Sender<DaemonCmd>,
+    update_fn: F,
+) -> (IpcResponse, bool)
+where
+    F: FnOnce(&mut EngineState) -> DaemonCmd,
+{
+    let Ok(mut s) = shared.lock() else {
+        return ipc_err("internal_error", "engine state lock unavailable");
+    };
+    let mut next_state = s.clone();
+    let cmd = update_fn(&mut next_state);
+    if cmd_tx.send(cmd).is_err() {
+        return ipc_err("shutting_down", "engine daemon is shutting down");
+    }
+    *s = next_state;
+    (IpcResponse::Ack, false)
+}
+
+fn handle_next_wallpaper(
+    cmd_tx: &Sender<DaemonCmd>,
+    base_dir: Option<&Path>,
+) -> (IpcResponse, bool) {
+    if let Some(dir) = base_dir {
+        let store = PlaylistStore::load(&dir.join("playlists.json")).unwrap_or_default();
+        let lib = LibraryIndex::load(&dir.join("library").join("library.json")).unwrap_or_default();
+        let (now_min, weekday) = local_clock_minute_and_weekday();
+        let mut idx = 0usize;
+        if resolve_next_playlist_wallpaper_at(
+            &store,
+            &lib,
+            now_min,
+            weekday,
+            &mut idx,
+            next_shuffle_seed(),
+        )
+        .is_none()
+        {
+            return ipc_err(
+                "no_playlist",
+                "no playlist with available wallpapers configured",
+            );
+        }
+    }
+    if cmd_tx.send(DaemonCmd::NextWallpaper).is_err() {
+        return ipc_err("shutting_down", "engine daemon is shutting down");
+    }
+    (IpcResponse::Ack, false)
+}
+
 /// IPC request dispatcher with optional app `base_dir` validation for restore/playlist commands.
 pub fn handle_ipc_request_at(
     req: IpcRequest,
@@ -261,106 +432,51 @@ pub fn handle_ipc_request_at(
             entry_id,
             source_path,
             params,
-        } => {
-            let trimmed = source_path.trim();
-            let path = PathBuf::from(trimmed);
-            if trimmed.is_empty() || !path.is_file() {
-                return (
-                    IpcResponse::Error {
-                        code: "invalid_source".to_string(),
-                        message: format!("wallpaper source missing or empty: '{trimmed}'"),
-                    },
-                    false,
-                );
-            }
-            if let Ok(mut s) = shared.lock() {
-                s.active_wallpapers = vec![entry_id.clone()];
-                s.paused = false;
-            }
-            let _ = cmd_tx.send(DaemonCmd::SetActiveWallpaper {
-                entry_id,
-                source_path: path,
-                params: params.map(PlaybackParams::sanitized),
-            });
-            (IpcResponse::Ack, false)
+        } => handle_set_active_wallpaper(entry_id, source_path, params, shared, cmd_tx),
+        IpcRequest::SetPaused(paused) => send_cmd_locked(shared, cmd_tx, |s| {
+            s.paused = paused;
+            DaemonCmd::SetPaused(paused)
+        }),
+        IpcRequest::NextWallpaper => handle_next_wallpaper(cmd_tx, base_dir),
+        IpcRequest::SetMuted(muted) => send_cmd_locked(shared, cmd_tx, |s| {
+            s.muted = muted;
+            DaemonCmd::SetMuted(muted)
+        }),
+        IpcRequest::ToggleMute => send_cmd_locked(shared, cmd_tx, |s| {
+            s.muted = !s.muted;
+            DaemonCmd::SetMuted(s.muted)
+        }),
+        IpcRequest::SetMasterVolume(volume) => {
+            let clamped = normalize_unit_f32(volume, 0.5);
+            send_cmd_locked(shared, cmd_tx, |s| {
+                s.master_volume = clamped;
+                DaemonCmd::SetMasterVolume(clamped)
+            })
         }
-        IpcRequest::SetPaused(paused) => {
-            if let Ok(mut s) = shared.lock() {
-                s.paused = paused;
-            }
-            let _ = cmd_tx.send(DaemonCmd::SetPaused(paused));
-            (IpcResponse::Ack, false)
-        }
-        IpcRequest::NextWallpaper => {
-            if let Some(dir) = base_dir {
-                let store = PlaylistStore::load(&dir.join("playlists.json")).unwrap_or_default();
-                let lib = LibraryIndex::load(&dir.join("library").join("library.json"))
-                    .unwrap_or_default();
-                let mut idx = 0usize;
-                if resolve_next_playlist_wallpaper(&store, &lib, current_minute_of_day(), &mut idx)
-                    .is_none()
-                {
-                    return (
-                        IpcResponse::Error {
-                            code: "no_playlist".to_string(),
-                            message: "no playlist with available wallpapers configured".to_string(),
-                        },
-                        false,
-                    );
-                }
-            }
-            let _ = cmd_tx.send(DaemonCmd::NextWallpaper);
-            (IpcResponse::Ack, false)
-        }
-        IpcRequest::SetMuted(_) => (
-            IpcResponse::Error {
-                code: "unsupported".to_string(),
-                message: "Audio playback is not supported in Vela v1.0".to_string(),
-            },
-            false,
-        ),
-        IpcRequest::SetMasterVolume(_) => (
-            IpcResponse::Error {
-                code: "unsupported".to_string(),
-                message: "Audio playback is not supported in Vela v1.0".to_string(),
-            },
-            false,
-        ),
         IpcRequest::SetSharpness(value) => {
-            let clamped = if value.is_finite() {
-                value.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let _ = cmd_tx.send(DaemonCmd::SetSharpness(clamped));
+            let clamped = normalize_unit_f32(value, 0.0);
+            if cmd_tx.send(DaemonCmd::SetSharpness(clamped)).is_err() {
+                return ipc_err("shutting_down", "engine daemon is shutting down");
+            }
             (IpcResponse::Ack, false)
         }
         IpcRequest::UpdatePlaybackParams(params) => {
-            let _ = cmd_tx.send(DaemonCmd::UpdatePlaybackParams(params.sanitized()));
+            if cmd_tx
+                .send(DaemonCmd::UpdatePlaybackParams(params.sanitized()))
+                .is_err()
+            {
+                return ipc_err("shutting_down", "engine daemon is shutting down");
+            }
             (IpcResponse::Ack, false)
         }
         IpcRequest::ApplyConfig => {
-            let _ = cmd_tx.send(DaemonCmd::ReloadConfig);
+            if cmd_tx.send(DaemonCmd::ReloadConfig).is_err() {
+                return ipc_err("shutting_down", "engine daemon is shutting down");
+            }
             (IpcResponse::Ack, false)
         }
         IpcRequest::RestoreDefaultWallpaper => {
-            if let Some(dir) = base_dir {
-                let backup = dir.join("original_wallpaper.txt");
-                if !backup.is_file() {
-                    return (
-                        IpcResponse::Error {
-                            code: "no_backup".to_string(),
-                            message: "original wallpaper backup file not found".to_string(),
-                        },
-                        false,
-                    );
-                }
-            }
-            if let Ok(mut s) = shared.lock() {
-                s.active_wallpapers.clear();
-            }
-            let _ = cmd_tx.send(DaemonCmd::RestoreDefaultWallpaper);
-            (IpcResponse::Ack, false)
+            handle_restore_default_wallpaper(shared, cmd_tx, base_dir)
         }
         IpcRequest::Shutdown => {
             shutdown_flag.store(true, Ordering::Relaxed);
@@ -372,14 +488,32 @@ pub fn handle_ipc_request_at(
 
 /// Returns true if an existing `vela-engine` instance answers `Ping` on `pipe_name`.
 pub fn ping_existing_daemon(pipe_name: &str) -> bool {
-    let Ok(mut client) = NamedPipeHandle::connect_client(pipe_name) else {
+    let mut client = None;
+    for attempt in 0..6 {
+        match NamedPipeHandle::connect_client(pipe_name) {
+            Ok(c) => {
+                client = Some(c);
+                break;
+            }
+            Err(crate::platform::windows::pipe::PipeError::Win32 { code: 231, .. }) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(crate::platform::windows::pipe::PipeError::Win32 { code: 2, .. })
+                if attempt < 2 =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return false,
+        }
+    }
+    let Some(mut client) = client else {
         return false;
     };
     if write_frame(&mut client, &IpcRequest::Ping).is_err() {
         return false;
     }
     matches!(
-        read_frame::<_, IpcResponse>(&mut client),
+        client.read_frame_timeout::<IpcResponse>(Duration::from_millis(500)),
         Ok(IpcResponse::Pong)
     )
 }
@@ -395,6 +529,65 @@ pub fn spawn_ipc_server(
 }
 
 #[cfg(windows)]
+struct IpcServerContext {
+    pipe_name: String,
+    shared: Arc<Mutex<EngineState>>,
+    cmd_tx: Sender<DaemonCmd>,
+    shutdown_flag: Arc<AtomicBool>,
+    wake_fn: Option<Arc<dyn Fn() + Send + Sync>>,
+    base_dir: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+fn serve_ipc_client(mut server: NamedPipeHandle, ctx: &IpcServerContext, read_timeout: Duration) {
+    match server.read_frame_timeout::<IpcRequest>(read_timeout) {
+        Ok(req) => {
+            let (resp, stop) = handle_ipc_request_at(
+                req,
+                &ctx.shared,
+                &ctx.cmd_tx,
+                &ctx.shutdown_flag,
+                ctx.base_dir.as_deref(),
+            );
+            let _ = write_frame(&mut server, &resp);
+            if let Some(ref wake) = ctx.wake_fn {
+                wake();
+            }
+            if stop {
+                ctx.shutdown_flag.store(true, Ordering::Relaxed);
+                // Unblock any pending `ConnectNamedPipe` in the listener loop.
+                let _ = NamedPipeHandle::connect_client(&ctx.pipe_name);
+            }
+            server.wait_peer_close(Duration::from_millis(150));
+        }
+        Err(
+            err @ (vela_core::error::VelaError::IpcJson { .. }
+            | vela_core::error::VelaError::IpcFrameTooLarge { .. }),
+        ) => {
+            let _ = write_frame(
+                &mut server,
+                &IpcResponse::Error {
+                    code: "bad_frame".to_string(),
+                    message: err.to_string(),
+                },
+            );
+            server.wait_peer_close(Duration::from_millis(50));
+        }
+        Err(_) => {}
+    }
+}
+
+#[cfg(windows)]
+struct ActiveClientGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(windows)]
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(windows)]
 pub fn spawn_ipc_server_with_wake(
     pipe_name: String,
     shared: Arc<Mutex<EngineState>>,
@@ -403,14 +596,42 @@ pub fn spawn_ipc_server_with_wake(
     wake_fn: Option<Arc<dyn Fn() + Send + Sync>>,
     base_dir: Option<PathBuf>,
 ) -> JoinHandle<()> {
+    spawn_ipc_server_with_timeout(
+        pipe_name,
+        shared,
+        cmd_tx,
+        shutdown_flag,
+        wake_fn,
+        base_dir,
+        Duration::from_secs(2),
+    )
+}
+
+#[cfg(windows)]
+fn spawn_ipc_server_with_timeout(
+    pipe_name: String,
+    shared: Arc<Mutex<EngineState>>,
+    cmd_tx: Sender<DaemonCmd>,
+    shutdown_flag: Arc<AtomicBool>,
+    wake_fn: Option<Arc<dyn Fn() + Send + Sync>>,
+    base_dir: Option<PathBuf>,
+    read_timeout: Duration,
+) -> JoinHandle<()> {
     use std::sync::atomic::AtomicUsize;
     const MAX_CONCURRENT_CLIENTS: usize = 8;
-    const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
+    let ctx = Arc::new(IpcServerContext {
+        pipe_name,
+        shared,
+        cmd_tx,
+        shutdown_flag,
+        wake_fn,
+        base_dir,
+    });
     let active_clients = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
-        while !shutdown_flag.load(Ordering::Relaxed) {
-            let mut server = match NamedPipeHandle::create_server(&pipe_name) {
+        while !ctx.shutdown_flag.load(Ordering::Relaxed) {
+            let mut server = match NamedPipeHandle::create_server(&ctx.pipe_name) {
                 Ok(pipe) => pipe,
                 Err(err) => {
                     tracing::warn!(error = %err, "CreateNamedPipeW failed; retrying");
@@ -422,7 +643,7 @@ pub fn spawn_ipc_server_with_wake(
                 tracing::debug!(error = %err, "ConnectNamedPipe ended with error");
                 continue;
             }
-            if shutdown_flag.load(Ordering::Relaxed) {
+            if ctx.shutdown_flag.load(Ordering::Relaxed) {
                 break;
             }
             if active_clients.load(Ordering::Acquire) >= MAX_CONCURRENT_CLIENTS {
@@ -433,38 +654,15 @@ pub fn spawn_ipc_server_with_wake(
                         message: "too many concurrent IPC clients".to_string(),
                     },
                 );
+                server.wait_peer_close(Duration::from_millis(50));
                 continue;
             }
-            let shared_c = Arc::clone(&shared);
-            let cmd_tx_c = cmd_tx.clone();
-            let shutdown_c = Arc::clone(&shutdown_flag);
-            let wake_c = wake_fn.clone();
-            let base_c = base_dir.clone();
-            let active_c = Arc::clone(&active_clients);
-            let pipe_c = pipe_name.clone();
-            active_c.fetch_add(1, Ordering::AcqRel);
+            let ctx_c = Arc::clone(&ctx);
+            active_clients.fetch_add(1, Ordering::AcqRel);
+            let guard = ActiveClientGuard(Arc::clone(&active_clients));
             thread::spawn(move || {
-                if server.wait_readable(CLIENT_READ_TIMEOUT).is_ok() {
-                    if let Ok(req) = read_frame::<_, IpcRequest>(&mut server) {
-                        let (resp, stop) = handle_ipc_request_at(
-                            req,
-                            &shared_c,
-                            &cmd_tx_c,
-                            &shutdown_c,
-                            base_c.as_deref(),
-                        );
-                        let _ = write_frame(&mut server, &resp);
-                        if let Some(ref wake) = wake_c {
-                            wake();
-                        }
-                        if stop {
-                            shutdown_c.store(true, Ordering::Relaxed);
-                            // Unblock any pending `ConnectNamedPipe` in the listener loop.
-                            let _ = NamedPipeHandle::connect_client(&pipe_c);
-                        }
-                    }
-                }
-                active_c.fetch_sub(1, Ordering::AcqRel);
+                let _guard = guard;
+                serve_ipc_client(server, &ctx_c, read_timeout);
             });
         }
     })
@@ -525,7 +723,7 @@ enum ActiveMedia {
 fn default_app_paths(force_portable: bool) -> vela_core::paths::AppPaths {
     let exe_dir = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .map(|p| vela_core::paths::exe_parent_dir(&p))
         .unwrap_or_else(|| PathBuf::from("."));
     let app_data = std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("Vela"))
@@ -592,20 +790,35 @@ fn evaluate_startup_crash_guard(
     (state, outcome)
 }
 
-fn apply_crash_outcome_to_config(config: &mut Config, outcome: &CrashOutcome) -> Option<String> {
-    if let CrashOutcome::DowngradeBackend { to, .. } = outcome {
-        config.performance.video_backend = VideoBackendMode::Ffmpeg;
-        config.graphics.renderer = match to.as_str() {
-            "vulkan" => RendererBackend::Vulkan,
-            "gl" => RendererBackend::Gl,
-            "dx12" | "dx12_warp" => RendererBackend::Dx12,
-            _ => config.graphics.renderer,
-        };
-        if to == "dx12_warp" {
-            return Some("dx12_warp".to_string());
-        }
+fn renderer_backend_key(renderer: RendererBackend) -> &'static str {
+    match renderer {
+        RendererBackend::Vulkan => "vulkan",
+        RendererBackend::Gl => "gl",
+        RendererBackend::Auto | RendererBackend::Dx12 => "dx12",
     }
-    None
+}
+
+fn apply_crash_outcome_to_config(
+    config: &mut Config,
+    initial_backend: &str,
+    outcome: &CrashOutcome,
+) -> Option<String> {
+    let target = match outcome {
+        CrashOutcome::DowngradeBackend { to, .. } => to.as_str(),
+        CrashOutcome::StayOnCurrent { backend } => backend.as_str(),
+        CrashOutcome::EnterSafeMode { .. } => return None,
+    };
+    if target == initial_backend {
+        return None;
+    }
+    config.performance.video_backend = VideoBackendMode::Ffmpeg;
+    config.graphics.renderer = match target {
+        "vulkan" => RendererBackend::Vulkan,
+        "gl" => RendererBackend::Gl,
+        "dx12" | "dx12_warp" => RendererBackend::Dx12,
+        _ => config.graphics.renderer,
+    };
+    (target == "dx12_warp").then(|| "dx12_warp".to_string())
 }
 
 fn prefers_wgpu_renderer(renderer: RendererBackend, renderer_override: Option<&str>) -> bool {
@@ -626,16 +839,27 @@ struct DaemonApp {
     windows: Vec<Arc<Window>>,
     monitor_dims: Vec<(String, u32, u32)>,
     media: ActiveMedia,
+    audio_shared: Arc<AudioSharedState>,
+    audio_guard: Option<AudioPlaybackGuard>,
+    active_entry_id: Option<String>,
     last_source: Option<PathBuf>,
     playback_params: PlaybackParams,
     force_redraw: bool,
     manual_paused: bool,
     guard_paused: bool,
+    lock_state: LockPauseState,
     guard_target_fps: Option<u32>,
     last_guard_poll: Instant,
     last_liveness_check: Instant,
     mf_consecutive_errors: u32,
+    video_retry_failures: u32,
+    video_retry_after: Option<Instant>,
+    pending_reattach_source: Option<PathBuf>,
+    reattach_failures: u32,
+    reattach_retry_after: Option<Instant>,
     crash_state: CrashGuardState,
+    initial_backend: String,
+    pipe_name: String,
     renderer_override: Option<String>,
     pending_reactivate_source: Option<PathBuf>,
     pending_renderer_reset: bool,
@@ -664,6 +888,16 @@ impl DaemonApp {
         };
         let playlists =
             PlaylistStore::load(&paths.base_dir.join("playlists.json")).unwrap_or_default();
+        let audio_shared = Arc::new(AudioSharedState::new(
+            config.audio.master_volume,
+            0.0,
+            config.audio.muted,
+        ));
+        audio_shared.set_auto_mute_flags(
+            config.audio.auto_mute_fullscreen,
+            config.audio.auto_mute_other_audio,
+        );
+        let initial_backend = renderer_backend_key(config.graphics.renderer).to_string();
         Self {
             paths,
             config,
@@ -678,16 +912,27 @@ impl DaemonApp {
             windows: Vec::new(),
             monitor_dims: Vec::new(),
             media: ActiveMedia::None,
+            audio_shared,
+            audio_guard: None,
+            active_entry_id: None,
             last_source: None,
             playback_params,
             force_redraw: false,
             manual_paused: false,
             guard_paused: false,
+            lock_state: LockPauseState::default(),
             guard_target_fps: None,
             last_guard_poll: Instant::now(),
             last_liveness_check: Instant::now(),
             mf_consecutive_errors: 0,
+            video_retry_failures: 0,
+            video_retry_after: None,
+            pending_reattach_source: None,
+            reattach_failures: 0,
+            reattach_retry_after: None,
             crash_state,
+            initial_backend,
+            pipe_name: DEFAULT_PIPE_NAME.to_string(),
             renderer_override: None,
             pending_reactivate_source: None,
             pending_renderer_reset: false,
@@ -698,6 +943,41 @@ impl DaemonApp {
             last_schedule_check: Instant::now(),
             last_schedule_label: None,
             shutting_down: false,
+        }
+    }
+
+    fn reload_playlists_and_audio(&mut self, cfg: &Config) {
+        match PlaylistStore::load(&self.paths.base_dir.join("playlists.json")) {
+            Ok(store) => self.playlists = store,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed reloading playlists.json; keeping previous playlists");
+            }
+        }
+        self.audio_shared.set_master_volume(cfg.audio.master_volume);
+        self.audio_shared.set_muted(cfg.audio.muted);
+        self.audio_shared.set_auto_mute_flags(
+            cfg.audio.auto_mute_fullscreen,
+            cfg.audio.auto_mute_other_audio,
+        );
+        if let Ok(mut st) = self.shared.lock() {
+            st.master_volume = cfg.audio.master_volume;
+            st.muted = cfg.audio.muted;
+        }
+        self.refresh_active_entry_volume();
+        if !self.safe_mode
+            && self.pending_reactivate_source.is_none()
+            && matches!(self.media, ActiveMedia::VideoMf { .. })
+            && self
+                .audio_guard
+                .as_ref()
+                .is_some_and(AudioPlaybackGuard::is_finished)
+        {
+            if let Some(src) = self.last_source.clone() {
+                self.audio_guard = Some(AudioPlaybackGuard::spawn(
+                    src,
+                    Arc::clone(&self.audio_shared),
+                ));
+            }
         }
     }
 
@@ -721,6 +1001,8 @@ impl DaemonApp {
         #[cfg(windows)]
         set_tray_language(cfg.general.language);
         #[cfg(windows)]
+        update_tray_hotkeys(&cfg.general.tray_hotkeys);
+        #[cfg(windows)]
         sync_taskbar_config(&cfg.taskbar);
         if cfg.display.mode != DisplayMode::PerMonitor && self.monitor_dims.len() > 1 {
             tracing::warn!(
@@ -739,11 +1021,57 @@ impl DaemonApp {
                 tracing::warn!(error = %err, "failed updating Start with Windows registry entry");
             }
         }
-        if let Ok(store) = PlaylistStore::load(&self.paths.base_dir.join("playlists.json")) {
-            self.playlists = store;
-        }
+        self.reload_playlists_and_audio(&cfg);
         self.config = cfg;
+        self.initial_backend = renderer_backend_key(self.config.graphics.renderer).to_string();
+        self.video_retry_failures = 0;
+        self.video_retry_after = None;
+        match self
+            .lock_state
+            .reconcile_config(self.config.performance.pause_on_lock, self.manual_paused)
+        {
+            LockReconcile::Pause => {
+                self.stop_video_worker();
+                self.release_mf_pause_sample();
+            }
+            LockReconcile::Resume => self.force_redraw = true,
+            LockReconcile::None => {}
+        }
+        self.sync_audio_paused_state();
         self.force_redraw = true;
+    }
+
+    fn stop_audio_guard(&mut self) {
+        if let Some(mut guard) = self.audio_guard.take() {
+            guard.stop();
+        }
+    }
+
+    fn refresh_active_entry_volume(&self) {
+        let lib_path = self.paths.library_dir.join("library.json");
+        let Ok(lib) = LibraryIndex::load(&lib_path) else {
+            return;
+        };
+        let entry_vol = self
+            .active_entry_id
+            .as_deref()
+            .and_then(|id| lib.get(id))
+            .or_else(|| {
+                self.last_source
+                    .as_deref()
+                    .and_then(|src| lib.entries.iter().find(|e| e.source_path == src))
+            })
+            .map(|e| e.volume)
+            .unwrap_or(0.0);
+        self.audio_shared.set_entry_volume(entry_vol);
+    }
+
+    fn sync_audio_paused_state(&self) {
+        let effective = self.manual_paused || self.guard_paused || self.lock_state.paused_by_lock;
+        self.audio_shared.set_paused(effective);
+        if let Ok(mut st) = self.shared.lock() {
+            st.paused = effective;
+        }
     }
 
     fn set_active_backend_label(&self, label: &str) {
@@ -776,6 +1104,9 @@ impl DaemonApp {
             .client_origin_screen(target.workerw)
             .map_err(|err| err.to_string())?;
         let plans = plan_monitor_sync(&monitors, workerw_origin, &[]);
+        if plans.is_empty() {
+            return Err("no active monitors available for wallpaper attachment".to_string());
+        }
 
         let mut specs = Vec::with_capacity(plans.len());
         let mut guards = Vec::with_capacity(plans.len());
@@ -871,6 +1202,7 @@ impl DaemonApp {
     }
 
     fn detach_desktop(&mut self) {
+        self.stop_audio_guard();
         self.stop_video_worker();
         self.media = ActiveMedia::None;
         // Drop GPU backend (and MF SourceReader/DXGI swapchains) before detaching child HWNDs.
@@ -994,6 +1326,11 @@ impl DaemonApp {
             }
             Err(err) => {
                 tracing::error!(error = %err, "failed opening ffmpeg fallback decoder");
+                self.media = ActiveMedia::None;
+                self.set_active_backend_label("");
+                let delay = compute_video_retry_backoff(self.video_retry_failures);
+                self.video_retry_failures = self.video_retry_failures.saturating_add(1);
+                self.video_retry_after = Some(Instant::now() + delay);
             }
         }
     }
@@ -1044,6 +1381,163 @@ impl DaemonApp {
         ))
     }
 
+    fn sync_active_wallpaper_id(&mut self, entry_id: Option<String>) {
+        self.active_entry_id = entry_id.clone();
+        if let Ok(mut st) = self.shared.lock() {
+            st.active_wallpapers = entry_id.into_iter().collect();
+        }
+    }
+
+    fn activate_shader_wallpaper(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        source: PathBuf,
+        prev_entry_id: Option<String>,
+        prev_source: Option<PathBuf>,
+    ) {
+        if self.safe_mode {
+            tracing::warn!("safe mode active; ignoring wallpaper activation");
+            self.sync_active_wallpaper_id(prev_entry_id);
+            return;
+        }
+        if !source.is_file() {
+            tracing::warn!(path = %source.display(), "wallpaper source missing");
+            self.sync_active_wallpaper_id(prev_entry_id);
+            return;
+        }
+        let wgsl = match read_and_validate_wgsl_file(&source) {
+            Ok(text) => text,
+            Err(err) => {
+                tracing::error!(path = %source.display(), error = %err, "rejected invalid WGSL shader");
+                self.sync_active_wallpaper_id(prev_entry_id);
+                self.last_source = prev_source;
+                return;
+            }
+        };
+        let backup = self.paths.base_dir.join("original_wallpaper.txt");
+        if !backup.exists() {
+            let wp = Win32WallpaperBackend;
+            if let Err(err) = backup_original_wallpaper_once(&wp, &backup) {
+                tracing::warn!(error = %err, "failed backing up original Windows wallpaper");
+            }
+        }
+        if let ActiveGpuBackend::WgpuFallback(ref mut r) = self.gpu {
+            if let Err(err) = r.try_replace_shader(&wgsl) {
+                tracing::error!(error = %err, "rejected invalid WGSL shader");
+                self.sync_active_wallpaper_id(prev_entry_id);
+                self.last_source = prev_source;
+                return;
+            }
+            let label = format!("{} ({})", BACKEND_WGPU_SHADER, r.resolved_backend);
+            self.finish_shader_activation(source, &label);
+            return;
+        }
+        self.stop_audio_guard();
+        self.stop_video_worker();
+        if let Err(err) = self.ensure_wgpu_host(event_loop) {
+            tracing::error!(error = %err, "failed initializing wgpu shader host");
+            self.sync_active_wallpaper_id(None);
+            self.last_source = None;
+            self.set_active_backend_label("");
+            return;
+        }
+        let label = if let ActiveGpuBackend::WgpuFallback(ref mut r) = self.gpu {
+            if let Err(err) = r.try_replace_shader(&wgsl) {
+                tracing::error!(error = %err, "rejected invalid WGSL shader");
+                self.media = ActiveMedia::None;
+                self.sync_active_wallpaper_id(None);
+                self.last_source = None;
+                self.set_active_backend_label("");
+                return;
+            }
+            format!("{} ({})", BACKEND_WGPU_SHADER, r.resolved_backend)
+        } else {
+            BACKEND_WGPU_SHADER.to_string()
+        };
+        self.finish_shader_activation(source, &label);
+    }
+
+    fn finish_shader_activation(&mut self, source: PathBuf, label: &str) {
+        self.stop_audio_guard();
+        self.stop_video_worker();
+        self.video_retry_failures = 0;
+        self.video_retry_after = None;
+        self.last_source = Some(source);
+        self.set_active_backend_label(label);
+        self.sync_audio_paused_state();
+        self.media = ActiveMedia::Shader {
+            last_presented_at: None,
+        };
+    }
+
+    fn activate_image_wallpaper(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        source: &Path,
+        use_wgpu_renderer: bool,
+    ) {
+        let image = match decode_image_file(source) {
+            Ok(img) => img,
+            Err(err) => {
+                tracing::error!(error = %err, "failed decoding image wallpaper");
+                return;
+            }
+        };
+        let (post, fit, _) = self.current_post_params();
+        if use_wgpu_renderer {
+            if let Err(err) = self.ensure_wgpu_host(event_loop) {
+                tracing::error!(error = %err, "failed initializing wgpu image host");
+                return;
+            }
+            let label = if let ActiveGpuBackend::WgpuFallback(ref mut r) = self.gpu {
+                r.restore_default_shader();
+                if let Some(frame) = image.frames.first() {
+                    r.upload_rgba(frame.width, frame.height, &frame.rgba);
+                    r.render_all(post, fit);
+                }
+                format!("wgpu-image ({})", r.resolved_backend)
+            } else {
+                "wgpu-image".to_string()
+            };
+            let scheduler = FrameScheduler::new(image.delays());
+            self.set_active_backend_label(&label);
+            self.media = ActiveMedia::Image {
+                image,
+                scheduler,
+                last_tick: Instant::now(),
+                uploaded_once: true,
+            };
+            return;
+        }
+        if let Err(err) = self.ensure_native_host(event_loop) {
+            tracing::error!(error = %err, "failed initializing D3D11 image host");
+            return;
+        }
+        let uploaded = if let ActiveGpuBackend::NativeD3d11(ref mut host) = self.gpu {
+            if let Some(frame) = image.frames.first() {
+                host.upload_image(frame.width, frame.height, &frame.rgba)
+                    .and_then(|()| host.render_all(post, fit))
+                    .map_err(|err| err.to_string())
+            } else {
+                Ok(())
+            }
+        } else {
+            Err("native D3D11 host unavailable".into())
+        };
+        if let Err(err) = uploaded {
+            tracing::error!(error = %err, "failed uploading image to D3D11 host");
+            return;
+        }
+        let scheduler = FrameScheduler::new(image.delays());
+        self.set_active_backend_label(BACKEND_D3D11_IMAGE);
+        self.media = ActiveMedia::Image {
+            image,
+            scheduler,
+            last_tick: Instant::now(),
+            uploaded_once: true,
+        };
+    }
+
     fn activate_wallpaper(&mut self, event_loop: &ActiveEventLoop, source: PathBuf) {
         if self.safe_mode {
             tracing::warn!("safe mode active; ignoring wallpaper activation");
@@ -1064,8 +1558,20 @@ impl DaemonApp {
                 tracing::warn!(error = %err, "failed backing up original Windows wallpaper");
             }
         }
+        if kind == PackageKind::Shader {
+            let prev_entry = self.active_entry_id.clone();
+            let prev_src = self.last_source.clone();
+            self.activate_shader_wallpaper(event_loop, source, prev_entry, prev_src);
+            return;
+        }
+        self.stop_audio_guard();
         self.stop_video_worker();
+        self.video_retry_failures = 0;
+        self.video_retry_after = None;
         self.last_source = Some(source.clone());
+        self.refresh_active_entry_volume();
+        self.audio_shared.set_speed(self.playback_params.speed);
+        self.sync_audio_paused_state();
         let use_wgpu_renderer = prefers_wgpu_renderer(
             self.config.graphics.renderer,
             self.renderer_override.as_deref(),
@@ -1076,7 +1582,13 @@ impl DaemonApp {
                     select_video_backend_order(self.config.performance.video_backend, &source);
                 if !use_wgpu_renderer && order.first() == Some(&BACKEND_MF_ZEROCOPY) {
                     match self.try_activate_video_mf(event_loop, &source) {
-                        Ok(()) => return,
+                        Ok(()) => {
+                            self.audio_guard = Some(AudioPlaybackGuard::spawn(
+                                source,
+                                Arc::clone(&self.audio_shared),
+                            ));
+                            return;
+                        }
                         Err(err) => {
                             tracing::warn!(
                                 error = %err,
@@ -1094,90 +1606,9 @@ impl DaemonApp {
                 self.activate_video_ffmpeg(event_loop, source);
             }
             PackageKind::Image => {
-                let image = match decode_image_file(&source) {
-                    Ok(img) => img,
-                    Err(err) => {
-                        tracing::error!(error = %err, "failed decoding image wallpaper");
-                        return;
-                    }
-                };
-                let (post, fit, _) = self.current_post_params();
-                if use_wgpu_renderer {
-                    if let Err(err) = self.ensure_wgpu_host(event_loop) {
-                        tracing::error!(error = %err, "failed initializing wgpu image host");
-                        return;
-                    }
-                    let label = if let ActiveGpuBackend::WgpuFallback(ref mut r) = self.gpu {
-                        r.restore_default_shader();
-                        if let Some(frame) = image.frames.first() {
-                            r.upload_rgba(frame.width, frame.height, &frame.rgba);
-                            r.render_all(post, fit);
-                        }
-                        format!("wgpu-image ({})", r.resolved_backend)
-                    } else {
-                        "wgpu-image".to_string()
-                    };
-                    let scheduler = FrameScheduler::new(image.delays());
-                    self.set_active_backend_label(&label);
-                    self.media = ActiveMedia::Image {
-                        image,
-                        scheduler,
-                        last_tick: Instant::now(),
-                        uploaded_once: true,
-                    };
-                    return;
-                }
-                if let Err(err) = self.ensure_native_host(event_loop) {
-                    tracing::error!(error = %err, "failed initializing D3D11 image host");
-                    return;
-                }
-                let uploaded = if let ActiveGpuBackend::NativeD3d11(ref mut host) = self.gpu {
-                    if let Some(frame) = image.frames.first() {
-                        host.upload_image(frame.width, frame.height, &frame.rgba)
-                            .and_then(|()| host.render_all(post, fit))
-                            .map_err(|err| err.to_string())
-                    } else {
-                        Ok(())
-                    }
-                } else {
-                    Err("native D3D11 host unavailable".into())
-                };
-                if let Err(err) = uploaded {
-                    tracing::error!(error = %err, "failed uploading image to D3D11 host");
-                    return;
-                }
-                let scheduler = FrameScheduler::new(image.delays());
-                self.set_active_backend_label(BACKEND_D3D11_IMAGE);
-                self.media = ActiveMedia::Image {
-                    image,
-                    scheduler,
-                    last_tick: Instant::now(),
-                    uploaded_once: true,
-                };
+                self.activate_image_wallpaper(event_loop, &source, use_wgpu_renderer)
             }
-            PackageKind::Shader => {
-                let Ok(wgsl) = std::fs::read_to_string(&source) else {
-                    tracing::error!(path = %source.display(), "failed reading WGSL shader");
-                    return;
-                };
-                if let Err(err) = self.ensure_wgpu_host(event_loop) {
-                    tracing::error!(error = %err, "failed initializing wgpu shader host");
-                    return;
-                }
-                let label = if let ActiveGpuBackend::WgpuFallback(ref mut r) = self.gpu {
-                    if let Err(err) = r.try_replace_shader(&wgsl) {
-                        tracing::error!(error = %err, "rejected invalid WGSL shader");
-                        return;
-                    }
-                    format!("{} ({})", BACKEND_WGPU_SHADER, r.resolved_backend)
-                } else {
-                    BACKEND_WGPU_SHADER.to_string()
-                };
-                self.set_active_backend_label(&label);
-                self.media = ActiveMedia::Shader {
-                    last_presented_at: None,
-                };
-            }
+            PackageKind::Shader => {}
         }
     }
 
@@ -1194,10 +1625,24 @@ impl DaemonApp {
                         self.playback_params = p.sanitized();
                     }
                     self.manual_paused = false;
-                    self.activate_wallpaper(event_loop, source_path);
+                    self.clear_reattach_state();
+                    let prev_entry = self.active_entry_id.clone();
+                    let prev_source = self.last_source.clone();
+                    self.active_entry_id = Some(entry_id);
+                    if detect_package_kind(&source_path) == Some(PackageKind::Shader) {
+                        self.activate_shader_wallpaper(
+                            event_loop,
+                            source_path,
+                            prev_entry,
+                            prev_source,
+                        );
+                    } else {
+                        self.activate_wallpaper(event_loop, source_path);
+                    }
                 }
                 DaemonCmd::SetPaused(p) => {
                     self.manual_paused = p;
+                    self.sync_audio_paused_state();
                     if p {
                         let tier = self.shared.lock().map(|s| s.tier).unwrap_or_default();
                         if resolve_pause_mode(self.config.performance.pause_mode, tier)
@@ -1206,6 +1651,31 @@ impl DaemonApp {
                             self.stop_video_worker();
                             self.release_mf_pause_sample();
                         }
+                    }
+                }
+                DaemonCmd::SetMuted(muted) => {
+                    self.config.audio.muted = muted;
+                    self.audio_shared.set_muted(muted);
+                }
+                DaemonCmd::SetMasterVolume(vol) => {
+                    self.config.audio.master_volume = vol;
+                    self.audio_shared.set_master_volume(vol);
+                }
+                DaemonCmd::SessionLocked(locked) => {
+                    if locked {
+                        if self.lock_state.on_session_lock(
+                            self.config.performance.pause_on_lock,
+                            self.manual_paused,
+                        ) {
+                            tracing::info!("session locked; pausing wallpaper");
+                            self.sync_audio_paused_state();
+                            self.stop_video_worker();
+                            self.release_mf_pause_sample();
+                        }
+                    } else if self.lock_state.on_session_unlock(self.manual_paused) {
+                        tracing::info!("session unlocked; resuming wallpaper");
+                        self.sync_audio_paused_state();
+                        self.force_redraw = true;
                     }
                 }
                 DaemonCmd::SetSharpness(value) => {
@@ -1218,22 +1688,29 @@ impl DaemonApp {
                 }
                 DaemonCmd::UpdatePlaybackParams(params) => {
                     self.playback_params = params.sanitized();
+                    self.audio_shared.set_speed(self.playback_params.speed);
                     self.force_redraw = true;
                 }
                 DaemonCmd::NextWallpaper => {
                     let lib_path = self.paths.library_dir.join("library.json");
                     let library = LibraryIndex::load(&lib_path).unwrap_or_default();
-                    if let Some((entry_id, path)) = resolve_next_playlist_wallpaper(
+                    let (now_min, weekday) = local_clock_minute_and_weekday();
+                    if let Some((entry_id, path)) = resolve_next_playlist_wallpaper_at(
                         &self.playlists,
                         &library,
-                        current_minute_of_day(),
+                        now_min,
+                        weekday,
                         &mut self.playlist_index,
+                        next_shuffle_seed(),
                     ) {
+                        self.last_rotation_at = Instant::now();
                         if let Ok(mut s) = self.shared.lock() {
                             s.active_wallpapers = vec![entry_id];
                             s.paused = false;
                         }
                         self.manual_paused = false;
+                        self.clear_reattach_state();
+                        self.sync_audio_paused_state();
                         self.activate_wallpaper(event_loop, path);
                     } else {
                         tracing::warn!("NextWallpaper skipped: no playlist with valid entries");
@@ -1260,6 +1737,7 @@ impl DaemonApp {
                 },
                 DaemonCmd::RestoreDefaultWallpaper => {
                     self.last_source = None;
+                    self.clear_reattach_state();
                     self.detach_desktop();
                     let backup = self.paths.base_dir.join("original_wallpaper.txt");
                     if backup.is_file() {
@@ -1291,8 +1769,10 @@ impl DaemonApp {
         }
         self.last_guard_poll = Instant::now();
         let power = query_power_status();
+        let fullscreen_active = is_fullscreen_active();
+        self.audio_shared.set_fullscreen_active(fullscreen_active);
         let inputs = GuardInputs {
-            fullscreen_active: is_fullscreen_active(),
+            fullscreen_active,
             occluded: is_desktop_occluded(),
             on_battery: power.and_then(|p| p.ac_line_online) == Some(false),
             battery_saver_on: power.and_then(|p| p.battery_saver_on) == Some(true),
@@ -1303,6 +1783,7 @@ impl DaemonApp {
         match evaluate_guard(&inputs, &self.config.performance, tier, refresh_hz) {
             GuardDecision::Paused { mode, .. } => {
                 self.guard_paused = true;
+                self.sync_audio_paused_state();
                 if mode == EffectivePauseMode::Deep {
                     self.stop_video_worker();
                     self.release_mf_pause_sample();
@@ -1310,6 +1791,7 @@ impl DaemonApp {
             }
             GuardDecision::Active { target_fps } | GuardDecision::Occluded { target_fps } => {
                 self.guard_paused = false;
+                self.sync_audio_paused_state();
                 self.guard_target_fps = Some(target_fps);
             }
         }
@@ -1367,7 +1849,7 @@ impl DaemonApp {
     }
 
     fn render_tick(&mut self, event_loop: &ActiveEventLoop) {
-        let is_paused = self.manual_paused || self.guard_paused;
+        let is_paused = self.manual_paused || self.guard_paused || self.lock_state.paused_by_lock;
         if is_paused && !self.force_redraw {
             return;
         }
@@ -1481,28 +1963,22 @@ impl DaemonApp {
         }
     }
 
-    fn render_tick_wgpu(
-        &mut self,
-        is_paused: bool,
-        force_redraw: bool,
-        params: PostProcessParams,
-        fit: vela_core::config::FitMode,
-        speed: f32,
-    ) {
-        let resume_source = if !is_paused {
-            match &self.media {
-                ActiveMedia::Video {
-                    source,
-                    worker: None,
-                    ..
-                } => Some(source.clone()),
-                _ => None,
-            }
-        } else {
-            None
+    fn try_resume_wgpu_video(&mut self) {
+        if self.video_retry_after.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        let source = match &self.media {
+            ActiveMedia::Video {
+                source,
+                worker: None,
+                ..
+            } => source.clone(),
+            _ => return,
         };
-        if let Some(source) = resume_source {
-            if let Ok((w, detected_fps, detected_yuv)) = self.start_video_decoder(&source) {
+        match self.start_video_decoder(&source) {
+            Ok((w, detected_fps, detected_yuv)) => {
+                self.video_retry_failures = 0;
+                self.video_retry_after = None;
                 if let ActiveMedia::Video {
                     ref mut worker,
                     ref mut fps,
@@ -1522,6 +1998,30 @@ impl DaemonApp {
                     }
                 }
             }
+            Err(err) => {
+                let delay = compute_video_retry_backoff(self.video_retry_failures);
+                self.video_retry_failures = self.video_retry_failures.saturating_add(1);
+                self.video_retry_after = Some(Instant::now() + delay);
+                tracing::warn!(
+                    error = %err,
+                    backoff_ms = delay.as_millis() as u64,
+                    failures = self.video_retry_failures,
+                    "wgpu video decoder restart failed; backing off"
+                );
+            }
+        }
+    }
+
+    fn render_tick_wgpu(
+        &mut self,
+        is_paused: bool,
+        force_redraw: bool,
+        params: PostProcessParams,
+        fit: vela_core::config::FitMode,
+        speed: f32,
+    ) {
+        if !is_paused {
+            self.try_resume_wgpu_video();
         }
         let cap_fps = self.effective_cap_fps();
         let mut backend_label_update: Option<&'static str> = None;
@@ -1631,36 +2131,45 @@ impl DaemonApp {
         }
         self.shutting_down = true;
         self.shutdown_flag.store(true, Ordering::Relaxed);
-        self.crash_state.crash_timestamps_secs.clear();
+        #[cfg(windows)]
+        {
+            // Unblock `ConnectNamedPipe` on this daemon's pipe when shutdown originates from tray or close.
+            let _ = NamedPipeHandle::connect_client(&self.pipe_name);
+        }
+        self.crash_state.reset(&self.initial_backend);
         let crash_path = crash_state_path(&self.paths);
         if let Err(err) = save_crash_state(&crash_path, &self.crash_state) {
             tracing::warn!(path = %crash_path.display(), error = %err, "failed clearing crash timestamps on clean exit");
         }
+        self.clear_reattach_state();
         self.detach_desktop();
         #[cfg(windows)]
         restore_all_taskbars();
         self.taskbar_watcher = None;
+        // winit 0.30.13 calls `wait_for_messages_impl` right after `about_to_wait` without
+        // checking `exit_code()`; switching to `Poll` prevents blocking forever in `Wait`.
+        event_loop.set_control_flow(ControlFlow::Poll);
         event_loop.exit();
     }
 
     fn tick_playlists(&mut self, event_loop: &ActiveEventLoop) {
         if self.manual_paused
             || self.guard_paused
+            || self.lock_state.paused_by_lock
             || self.playlists.playlists.is_empty()
             || self.last_schedule_check.elapsed() < Duration::from_secs(5)
         {
             return;
         }
         self.last_schedule_check = Instant::now();
-        let now_min = current_minute_of_day();
-        let Some(pl) = self.playlists.playlists.first() else {
+        let (now_min, weekday) = local_clock_minute_and_weekday();
+        let lib_path = self.paths.library_dir.join("library.json");
+        let library = LibraryIndex::load(&lib_path).unwrap_or_default();
+        let Some((pl, active_schedule)) =
+            select_active_playlist_and_schedule(&self.playlists, &library, now_min, weekday)
+        else {
             return;
         };
-        let active_schedule = pl
-            .schedules
-            .iter()
-            .find(|r| r.matches_minute(now_min) && !r.entry_ids.is_empty())
-            .map(|r| r.label.clone());
         let schedule_changed = active_schedule != self.last_schedule_label;
         let interval_secs = u64::from(pl.interval.as_minutes().max(1)).saturating_mul(60);
         let interval_due = self.last_rotation_at.elapsed() >= Duration::from_secs(interval_secs);
@@ -1671,19 +2180,167 @@ impl DaemonApp {
         if !interval_due && self.last_source.is_none() {
             return;
         }
-        let lib_path = self.paths.library_dir.join("library.json");
-        let library = LibraryIndex::load(&lib_path).unwrap_or_default();
-        if let Some((entry_id, path)) = resolve_next_playlist_wallpaper(
+        if let Some((entry_id, path)) = resolve_next_playlist_wallpaper_at(
             &self.playlists,
             &library,
             now_min,
+            weekday,
             &mut self.playlist_index,
+            next_shuffle_seed(),
         ) {
             self.last_rotation_at = Instant::now();
+            // Avoid re-initializing decoder/swapchain when auto-rotation lands on the same file.
+            if self.last_source.as_deref() == Some(path.as_path()) {
+                return;
+            }
             if let Ok(mut s) = self.shared.lock() {
                 s.active_wallpapers = vec![entry_id];
             }
             self.activate_wallpaper(event_loop, path);
+        }
+    }
+
+    fn clear_reattach_state(&mut self) {
+        self.pending_reattach_source = None;
+        self.reattach_failures = 0;
+        self.reattach_retry_after = None;
+    }
+
+    fn try_reattach_pending(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(src) = self.pending_reattach_source.clone() else {
+            return;
+        };
+        if self.safe_mode || !src.is_file() {
+            self.clear_reattach_state();
+            return;
+        }
+        let prev_entry = self.active_entry_id.clone();
+        self.activate_wallpaper(event_loop, src.clone());
+        if self.gpu.is_some() {
+            self.clear_reattach_state();
+            return;
+        }
+        let delay = compute_reattach_backoff(self.reattach_failures);
+        self.reattach_failures = self.reattach_failures.saturating_add(1);
+        self.reattach_retry_after = Some(Instant::now() + delay);
+        self.pending_reattach_source = Some(src.clone());
+        self.last_source = Some(src);
+        self.active_entry_id = prev_entry;
+        tracing::warn!(
+            failures = self.reattach_failures,
+            backoff_ms = delay.as_millis() as u64,
+            "WorkerW unavailable during Explorer restart; scheduling reattach retry"
+        );
+    }
+
+    fn handle_reattach_if_needed(&mut self, event_loop: &ActiveEventLoop, display_changed: bool) {
+        let taskbar_created = self
+            .taskbar_watcher
+            .as_ref()
+            .is_some_and(TaskbarCreatedWatcher::take_taskbar_created);
+        if taskbar_created {
+            #[cfg(windows)]
+            reapply_taskbar_accent();
+        }
+        if self.gpu.is_some() {
+            let need_reattach = taskbar_created
+                || display_changed
+                || (self.last_liveness_check.elapsed() >= Duration::from_millis(500) && {
+                    self.last_liveness_check = Instant::now();
+                    let valid = self
+                        .target
+                        .is_some_and(|t| self.backend.is_window_valid(t.workerw));
+                    should_reattach(ReattachTrigger {
+                        taskbar_created_event: false,
+                        workerw_valid: valid,
+                    })
+                });
+            if need_reattach {
+                let prev_source = self.last_source.clone();
+                self.detach_desktop();
+                self.pending_reattach_source = prev_source;
+                self.reattach_failures = 0;
+                self.reattach_retry_after = None;
+                self.try_reattach_pending(event_loop);
+            }
+        } else if self.pending_reattach_source.is_some() {
+            let due = taskbar_created
+                || display_changed
+                || self
+                    .reattach_retry_after
+                    .is_none_or(|t| Instant::now() >= t);
+            if due {
+                self.try_reattach_pending(event_loop);
+            }
+        }
+    }
+
+    fn refresh_monitors_if_display_changed(&mut self) -> bool {
+        let display_changed = take_display_changed();
+        if display_changed {
+            if let Ok(list) = self.backend.enumerate_monitors() {
+                let names: Vec<String> = list.into_iter().map(|m| m.device_name).collect();
+                if let Ok(mut st) = self.shared.lock() {
+                    st.monitors = names;
+                }
+            }
+        }
+        display_changed
+    }
+
+    fn next_poll_wait(&self) -> Option<Duration> {
+        let is_paused = self.manual_paused || self.guard_paused || self.lock_state.paused_by_lock;
+        match &self.media {
+            ActiveMedia::None => compute_daemon_poll_wait(
+                SleepMediaKind::None,
+                is_paused,
+                Duration::ZERO,
+                Duration::ZERO,
+            ),
+            ActiveMedia::VideoMf { next_frame_at, .. } => compute_daemon_poll_wait(
+                SleepMediaKind::Video,
+                is_paused,
+                Duration::ZERO,
+                next_frame_at.saturating_duration_since(Instant::now()),
+            ),
+            ActiveMedia::Video {
+                last_frame_at, fps, ..
+            } => compute_daemon_poll_wait(
+                SleepMediaKind::Video,
+                is_paused,
+                last_frame_at.elapsed(),
+                compute_video_frame_interval(*fps, self.playback_params.speed),
+            ),
+            ActiveMedia::Image {
+                image,
+                scheduler,
+                uploaded_once,
+                ..
+            } if !image.is_animated() && *uploaded_once => compute_daemon_poll_wait(
+                SleepMediaKind::StaticImage,
+                is_paused,
+                Duration::ZERO,
+                scheduler.time_until_next(),
+            ),
+            ActiveMedia::Image { scheduler, .. } => compute_daemon_poll_wait(
+                SleepMediaKind::AnimatedImage,
+                is_paused,
+                Duration::ZERO,
+                scheduler.time_until_next(),
+            ),
+            ActiveMedia::Shader { .. } => {
+                let shader_wait = match self.effective_cap_fps() {
+                    0 => ACTIVE_POLL_SLEEP,
+                    cap => Duration::from_secs_f64(1.0 / f64::from(cap.max(1)))
+                        .clamp(Duration::from_millis(8), PARK_WAIT),
+                };
+                compute_daemon_poll_wait(
+                    SleepMediaKind::Shader,
+                    is_paused,
+                    Duration::ZERO,
+                    shader_wait,
+                )
+            }
         }
     }
 }
@@ -1711,97 +2368,61 @@ impl ApplicationHandler for DaemonApp {
         if self.shutting_down {
             return;
         }
+        let display_changed = self.refresh_monitors_if_display_changed();
+        self.handle_reattach_if_needed(event_loop, display_changed);
         if self.gpu.is_some() {
             self.update_guard();
             self.tick_playlists(event_loop);
-            let taskbar_created = self
-                .taskbar_watcher
-                .as_ref()
-                .is_some_and(TaskbarCreatedWatcher::take_taskbar_created);
-            let display_changed = take_display_changed();
-            let need_reattach = taskbar_created
-                || display_changed
-                || (self.last_liveness_check.elapsed() >= Duration::from_millis(500) && {
-                    self.last_liveness_check = Instant::now();
-                    let valid = self
-                        .target
-                        .is_some_and(|t| self.backend.is_window_valid(t.workerw));
-                    should_reattach(ReattachTrigger {
-                        taskbar_created_event: false,
-                        workerw_valid: valid,
-                    })
-                });
-            if need_reattach {
-                let prev_source = self.last_source.clone();
-                self.detach_desktop();
-                if let Some(src) = prev_source {
-                    self.activate_wallpaper(event_loop, src);
-                }
-            }
             self.render_tick(event_loop);
-            let is_paused = self.manual_paused || self.guard_paused;
-            let sleep_plan = match &self.media {
-                ActiveMedia::None => compute_daemon_poll_wait(
-                    SleepMediaKind::None,
-                    is_paused,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                ),
-                ActiveMedia::VideoMf { next_frame_at, .. } => compute_daemon_poll_wait(
-                    SleepMediaKind::Video,
-                    is_paused,
-                    Duration::ZERO,
-                    next_frame_at.saturating_duration_since(Instant::now()),
-                ),
-                ActiveMedia::Video {
-                    last_frame_at, fps, ..
-                } => compute_daemon_poll_wait(
-                    SleepMediaKind::Video,
-                    is_paused,
-                    last_frame_at.elapsed(),
-                    compute_video_frame_interval(*fps, self.playback_params.speed),
-                ),
-                ActiveMedia::Image {
-                    image,
-                    scheduler,
-                    uploaded_once,
-                    ..
-                } if !image.is_animated() && *uploaded_once => compute_daemon_poll_wait(
-                    SleepMediaKind::StaticImage,
-                    is_paused,
-                    Duration::ZERO,
-                    scheduler.time_until_next(),
-                ),
-                ActiveMedia::Image { scheduler, .. } => compute_daemon_poll_wait(
-                    SleepMediaKind::AnimatedImage,
-                    is_paused,
-                    Duration::ZERO,
-                    scheduler.time_until_next(),
-                ),
-                ActiveMedia::Shader { .. } => {
-                    let shader_wait = match self.effective_cap_fps() {
-                        0 => ACTIVE_POLL_SLEEP,
-                        cap => Duration::from_secs_f64(1.0 / f64::from(cap.max(1)))
-                            .clamp(Duration::from_millis(8), PARK_WAIT),
-                    };
-                    compute_daemon_poll_wait(
-                        SleepMediaKind::Shader,
-                        is_paused,
-                        Duration::ZERO,
-                        shader_wait,
-                    )
-                }
-            };
-            match sleep_plan {
+            match self.next_poll_wait() {
                 Some(wait) => {
                     event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
                 }
                 None => event_loop.set_control_flow(ControlFlow::Wait),
             }
+        } else if let Some(retry_at) = self.reattach_retry_after {
+            let wait = retry_at
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(50), PARK_WAIT);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
+}
+
+/// Resolves single-instance mutex conflict honestly: exit `Ok(())` only if live pipe responds.
+fn decide_mutex_conflict_result(pipe_alive: bool) -> Result<(), String> {
+    if pipe_alive {
+        Ok(())
+    } else {
+        Err(
+            "single-instance mutex is held by an unresponsive Vela process; close existing Vela processes and retry"
+                .to_string(),
+        )
+    }
+}
+
+/// Returns `true` when daemon boot should persist DXGI-light `cached_probe` metadata.
+fn should_persist_dxgi_boot_probe(renderer: RendererBackend) -> bool {
+    matches!(renderer, RendererBackend::Auto | RendererBackend::Dx12)
+}
+
+/// Polls for an existing daemon pipe when the single-instance mutex is already held (covers boot race).
+fn wait_for_booting_pipe(
+    max_attempts: usize,
+    step: Duration,
+    mut ping_fn: impl FnMut() -> bool,
+) -> bool {
+    for attempt in 0..max_attempts {
+        if ping_fn() {
+            return true;
+        }
+        if attempt + 1 < max_attempts && !step.is_zero() {
+            thread::sleep(step);
+        }
+    }
+    false
 }
 
 /// Runs the background `vela-engine` daemon with Named Pipe IPC server and WorkerW attachment.
@@ -1810,8 +2431,17 @@ pub fn run_daemon(force_portable: bool) -> Result<(), String> {
     let _single_instance = match SingleInstanceGuard::acquire(r"Local\VelaEngineSingleInstance") {
         Ok(Some(guard)) => guard,
         Ok(None) => {
-            tracing::info!("vela-engine single-instance mutex already held; exiting");
-            return Ok(());
+            let pipe_alive = wait_for_booting_pipe(16, Duration::from_millis(100), || {
+                ping_existing_daemon(DEFAULT_PIPE_NAME)
+            });
+            if pipe_alive {
+                tracing::info!("vela-engine single-instance mutex already held; exiting");
+            } else {
+                tracing::error!(
+                    "vela-engine single-instance mutex held while IPC pipe is unresponsive"
+                );
+            }
+            return decide_mutex_conflict_result(pipe_alive);
         }
         Err(err) => {
             tracing::warn!(error = %err, "single-instance mutex unavailable; falling back to pipe ping");
@@ -1851,18 +2481,15 @@ pub fn run_daemon(force_portable: bool) -> Result<(), String> {
             tracing::warn!(error = %err, "failed syncing Start with Windows on daemon startup");
         }
     }
-    let initial_backend = match config.graphics.renderer {
-        RendererBackend::Vulkan => "vulkan",
-        RendererBackend::Gl => "gl",
-        RendererBackend::Auto | RendererBackend::Dx12 => "dx12",
-    };
+    let initial_backend = renderer_backend_key(config.graphics.renderer);
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let (crash_state, crash_outcome) =
         evaluate_startup_crash_guard(&crash_state_path(&paths), initial_backend, now_secs);
-    let renderer_override = apply_crash_outcome_to_config(&mut config, &crash_outcome);
+    let renderer_override =
+        apply_crash_outcome_to_config(&mut config, initial_backend, &crash_outcome);
     let safe_mode = matches!(crash_outcome, CrashOutcome::EnterSafeMode { .. });
     if let CrashOutcome::EnterSafeMode {
         restore_default_wallpaper: true,
@@ -1883,36 +2510,38 @@ pub fn run_daemon(force_portable: bool) -> Result<(), String> {
     let is_laptop = query_power_status()
         .and_then(|s| s.is_laptop)
         .unwrap_or(false);
-    let candidates = if matches!(
-        config.graphics.renderer,
-        RendererBackend::Vulkan | RendererBackend::Gl
-    ) {
-        vela_core::probe::enumerate_adapters()
-    } else {
-        crate::platform::windows::d3d11_mf::enumerate_dxgi_adapters()
-    };
+    // Always use DXGI-light probe during boot so Named Pipe IPC becomes ready quickly
+    // without blocking 3s+ on Vulkan/GL loader hooks before any wallpaper is activated.
+    let candidates = crate::platform::windows::d3d11_mf::enumerate_dxgi_adapters();
     let selection =
         vela_core::probe::select_adapter(&candidates, &config.graphics, is_laptop, ram_mb, vram_mb);
     let detected_tier = selection.as_ref().map(|sel| sel.tier).unwrap_or_default();
-    if let Some(ref sel) = selection {
-        let stale = config
-            .graphics
-            .cached_probe
-            .as_ref()
-            .is_none_or(|c| !vela_core::probe::is_cache_valid(c, &candidates));
-        if stale {
-            config.graphics.cached_probe = Some(vela_core::probe::to_cached_probe(sel));
-            if paths.config_file.is_file() {
-                let _ = vela_core::config::save_config(&paths.config_file, &config);
+    if should_persist_dxgi_boot_probe(config.graphics.renderer) {
+        if let Some(ref sel) = selection {
+            let stale = config
+                .graphics
+                .cached_probe
+                .as_ref()
+                .is_none_or(|c| !vela_core::probe::is_cache_valid(c, &candidates));
+            if stale {
+                config.graphics.cached_probe = Some(vela_core::probe::to_cached_probe(sel));
+                if paths.config_file.is_file() {
+                    let _ = vela_core::config::save_config(&paths.config_file, &config);
+                }
             }
         }
     }
 
+    let detected_monitors: Vec<String> = Win32DesktopBackend
+        .enumerate_monitors()
+        .map(|list| list.into_iter().map(|m| m.device_name).collect())
+        .unwrap_or_default();
     let mut initial_state = EngineState {
         muted: config.audio.muted,
         master_volume: config.audio.master_volume,
         active_backend: String::new(),
         safe_mode,
+        monitors: detected_monitors,
         ..EngineState::default()
     };
     initial_state.tier = detected_tier;
@@ -1927,12 +2556,17 @@ pub fn run_daemon(force_portable: bool) -> Result<(), String> {
     });
 
     #[cfg(windows)]
-    let _tray_guard = SystemTrayGuard::spawn(
-        cmd_tx.clone(),
-        Arc::clone(&shared),
-        config.general.language,
-        Arc::clone(&wake_fn),
-    );
+    let _tray_guard = {
+        crate::platform::windows::tray::set_tray_portable(paths.portable);
+        SystemTrayGuard::spawn(
+            cmd_tx.clone(),
+            Arc::clone(&shared),
+            config.general.language,
+            Arc::clone(&wake_fn),
+        )
+    };
+    #[cfg(windows)]
+    update_tray_hotkeys(&config.general.tray_hotkeys);
     #[cfg(windows)]
     let _taskbar_guard = TaskbarGuard::new(&config.taskbar);
 
@@ -1956,14 +2590,18 @@ pub fn run_daemon(force_portable: bool) -> Result<(), String> {
         safe_mode,
     );
     app.renderer_override = renderer_override;
-    event_loop
+    let loop_res = event_loop
         .run_app(&mut app)
-        .map_err(|err| format!("daemon event loop error: {err}"))
+        .map_err(|err| format!("daemon event loop error: {err}"));
+    tracing::info!(ok = loop_res.is_ok(), "daemon event loop exited");
+    loop_res
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::atomic::AtomicU64;
+
+    use vela_core::ipc::read_frame;
 
     use super::*;
 
@@ -2296,6 +2934,16 @@ mod tests {
     }
 
     #[test]
+    fn v11_p0_mutex_conflict_and_dxgi_boot_probe_policy() {
+        assert!(decide_mutex_conflict_result(true).is_ok());
+        assert!(decide_mutex_conflict_result(false).is_err());
+        assert!(should_persist_dxgi_boot_probe(RendererBackend::Auto));
+        assert!(should_persist_dxgi_boot_probe(RendererBackend::Dx12));
+        assert!(!should_persist_dxgi_boot_probe(RendererBackend::Vulkan));
+        assert!(!should_persist_dxgi_boot_probe(RendererBackend::Gl));
+    }
+
+    #[test]
     fn qa_r8_bug_048_handle_ipc_master_volume_nan_stays_nan() {
         let shared = Mutex::new(EngineState::default());
         let shutdown = AtomicBool::new(false);
@@ -2353,7 +3001,7 @@ mod tests {
             }
         );
         let mut cfg = Config::default();
-        apply_crash_outcome_to_config(&mut cfg, &o2);
+        apply_crash_outcome_to_config(&mut cfg, "dx12", &o2);
         assert_eq!(cfg.graphics.renderer, RendererBackend::Vulkan);
         assert_eq!(cfg.performance.video_backend, VideoBackendMode::Ffmpeg);
 
@@ -2497,6 +3145,9 @@ mod tests {
             sharpness: 0.0,
             fit_mode: vela_core::config::FitMode::Fill,
             default_fps: 60,
+            width: None,
+            height: None,
+            file_size_bytes: None,
             missing: false,
         });
         let store = PlaylistStore {
@@ -2511,6 +3162,7 @@ mod tests {
                     start_minute: 0,
                     end_minute: 0,
                     entry_ids: vec!["ok".into()],
+                    days_of_week: Vec::new(),
                 }],
             }],
             assignments: vec![],
@@ -2624,6 +3276,9 @@ mod tests {
                 saturation: 1.0,
                 sharpness: 0.0,
                 fit_mode: vela_core::config::FitMode::Fill,
+                width: None,
+                height: None,
+                file_size_bytes: None,
                 missing: false,
             });
         }
@@ -2701,5 +3356,931 @@ mod tests {
         assert!(sync_startup_on_boot(&mut s, true, exe, false).unwrap());
         assert!(sync_startup_on_boot(&mut s, false, exe, false).unwrap());
         assert_eq!(s.0, vec![true, false]);
+    }
+
+    #[test]
+    fn sl_r03_slowloris_partial_header_and_unread_reply_do_not_hang_server() {
+        use std::io::Write;
+        let seq = TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe = format!(r"\\.\pipe\vela-sl-r03-slow-{}-{seq}", std::process::id());
+        let shared = Arc::new(Mutex::new(EngineState::default()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::channel();
+        let server = spawn_ipc_server_with_timeout(
+            pipe.clone(),
+            Arc::clone(&shared),
+            tx,
+            Arc::clone(&shutdown),
+            None,
+            None,
+            Duration::from_millis(80),
+        );
+
+        // 1. Partial-header (1 byte), claimed-500B-with-0-body, claimed-10B-with-3-body, silent client.
+        let mut held = Vec::new();
+        for chunk in [
+            &[][..],
+            &[0x0A][..],
+            &500u32.to_le_bytes()[..],
+            &[10, 0, 0, 0, b'{', b'"', b't'][..],
+        ] {
+            let mut c = connect_with_retry(&pipe);
+            if !chunk.is_empty() {
+                let _ = c.write_all(chunk);
+            }
+            held.push(c);
+        }
+
+        // 2. Ping written without reading reply must not block worker/FlushFileBuffers forever.
+        let mut no_read = connect_with_retry(&pipe);
+        write_frame(&mut no_read, &IpcRequest::Ping).unwrap();
+        held.push(no_read);
+
+        // 3. Server must remain immediately responsive to a healthy client while slowloris clients linger.
+        assert!(ping_existing_daemon(&pipe));
+
+        // 4. Wait past the 80ms read deadline and confirm all 8 worker slots recover cleanly.
+        thread::sleep(Duration::from_millis(220));
+        drop(held);
+        assert!(ping_existing_daemon(&pipe));
+
+        // 5. Verify ping_existing_daemon times out quickly on a silent mock pipe server.
+        let wedged = format!(r"\\.\pipe\vela-sl-r03-wedged-{}-{seq}", std::process::id());
+        let mut wserver = NamedPipeHandle::create_server(&wedged).unwrap();
+        let wedged_c = wedged.clone();
+        let wthread = thread::spawn(move || {
+            let _ = wserver.accept();
+            thread::sleep(Duration::from_millis(650));
+        });
+        let started = Instant::now();
+        assert!(!ping_existing_daemon(&wedged_c));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        wthread.join().unwrap();
+
+        let mut end = connect_with_retry(&pipe);
+        write_frame(&mut end, &IpcRequest::Shutdown).unwrap();
+        assert_eq!(
+            end.read_frame_timeout::<IpcResponse>(Duration::from_millis(500))
+                .unwrap(),
+            IpcResponse::Ack
+        );
+        drop(end);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sl_r03_bad_frame_error_and_double_concurrent_shutdown() {
+        use std::io::Write;
+        let seq = TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe = format!(r"\\.\pipe\vela-sl-r03-bad-{}-{seq}", std::process::id());
+        let shared = Arc::new(Mutex::new(EngineState::default()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::channel();
+        let server = spawn_ipc_server(pipe.clone(), Arc::clone(&shared), tx, Arc::clone(&shutdown));
+
+        let bad_payloads = [
+            0u32.to_le_bytes().to_vec(),
+            ((vela_core::ipc::MAX_IPC_FRAME_BYTES + 1) as u32)
+                .to_le_bytes()
+                .to_vec(),
+            {
+                let b = br#"{"type":"does_not_exist"}"#;
+                let mut v = (b.len() as u32).to_le_bytes().to_vec();
+                v.extend_from_slice(b);
+                v
+            },
+        ];
+        for raw in bad_payloads {
+            let mut c = connect_with_retry(&pipe);
+            c.write_all(&raw).unwrap();
+            let resp = c
+                .read_frame_timeout::<IpcResponse>(Duration::from_millis(500))
+                .unwrap();
+            assert!(
+                matches!(resp, IpcResponse::Error { ref code, .. } if code == "bad_frame"),
+                "expected bad_frame Error, got {resp:?}"
+            );
+            drop(c);
+        }
+
+        // Concurrent double-shutdown must exit cleanly without deadlock.
+        let mut s_handles = Vec::new();
+        for _ in 0..2 {
+            let p = pipe.clone();
+            s_handles.push(thread::spawn(move || {
+                if let Ok(mut c) = NamedPipeHandle::connect_client(&p) {
+                    if write_frame(&mut c, &IpcRequest::Shutdown).is_ok() {
+                        let _ = c.read_frame_timeout::<IpcResponse>(Duration::from_millis(500));
+                    }
+                }
+            }));
+        }
+        for h in s_handles {
+            h.join().unwrap();
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sl_r03_four_thread_flood_preserves_state_lockstep_and_responses() {
+        use std::io::Write;
+        let seq = TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe = format!(r"\\.\pipe\vela-sl-r03-flood-{}-{seq}", std::process::id());
+        let shared = Arc::new(Mutex::new(EngineState::default()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let server = spawn_ipc_server(pipe.clone(), Arc::clone(&shared), tx, Arc::clone(&shutdown));
+
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let p = pipe.clone();
+            handles.push(thread::spawn(move || {
+                for i in 0..20usize {
+                    let mut c = connect_with_retry(&p);
+                    match (t + i) % 7 {
+                        0 => {
+                            write_frame(&mut c, &IpcRequest::Ping).unwrap();
+                            assert_eq!(
+                                c.read_frame_timeout::<IpcResponse>(Duration::from_secs(2))
+                                    .unwrap(),
+                                IpcResponse::Pong
+                            );
+                        }
+                        1 => {
+                            write_frame(&mut c, &IpcRequest::GetState).unwrap();
+                            assert!(matches!(
+                                c.read_frame_timeout::<IpcResponse>(Duration::from_secs(2))
+                                    .unwrap(),
+                                IpcResponse::State(_)
+                            ));
+                        }
+                        2 => {
+                            write_frame(&mut c, &IpcRequest::SetMuted(i % 2 == 0)).unwrap();
+                            assert_eq!(
+                                c.read_frame_timeout::<IpcResponse>(Duration::from_secs(2))
+                                    .unwrap(),
+                                IpcResponse::Ack
+                            );
+                        }
+                        3 => {
+                            let vol = ((t * 20 + i) as f32 / 100.0).clamp(0.0, 1.0);
+                            write_frame(&mut c, &IpcRequest::SetMasterVolume(vol)).unwrap();
+                            assert_eq!(
+                                c.read_frame_timeout::<IpcResponse>(Duration::from_secs(2))
+                                    .unwrap(),
+                                IpcResponse::Ack
+                            );
+                        }
+                        4 => {
+                            write_frame(&mut c, &IpcRequest::ToggleMute).unwrap();
+                            assert_eq!(
+                                c.read_frame_timeout::<IpcResponse>(Duration::from_secs(2))
+                                    .unwrap(),
+                                IpcResponse::Ack
+                            );
+                        }
+                        5 => {
+                            write_frame(&mut c, &IpcRequest::ApplyConfig).unwrap();
+                            assert_eq!(
+                                c.read_frame_timeout::<IpcResponse>(Duration::from_secs(2))
+                                    .unwrap(),
+                                IpcResponse::Ack
+                            );
+                        }
+                        _ => {
+                            let bad = b"{bad";
+                            let mut raw = (bad.len() as u32).to_le_bytes().to_vec();
+                            raw.extend_from_slice(bad);
+                            c.write_all(&raw).unwrap();
+                            assert!(matches!(
+                                c.read_frame_timeout::<IpcResponse>(Duration::from_secs(2))
+                                    .unwrap(),
+                                IpcResponse::Error { ref code, .. } if code == "bad_frame"
+                            ));
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut end = connect_with_retry(&pipe);
+        write_frame(&mut end, &IpcRequest::Shutdown).unwrap();
+        assert_eq!(
+            end.read_frame_timeout::<IpcResponse>(Duration::from_secs(2))
+                .unwrap(),
+            IpcResponse::Ack
+        );
+        drop(end);
+        server.join().unwrap();
+
+        // Replay drained FIFO DaemonCmd queue and assert exact lockstep with EngineState.
+        let mut replayed_muted = false;
+        let mut replayed_vol = 0.5f32;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                DaemonCmd::SetMuted(m) => replayed_muted = m,
+                DaemonCmd::SetMasterVolume(v) => replayed_vol = v,
+                _ => {}
+            }
+        }
+        let final_state = shared.lock().unwrap();
+        assert_eq!(final_state.muted, replayed_muted);
+        assert_eq!(final_state.master_volume.to_bits(), replayed_vol.to_bits());
+    }
+
+    #[test]
+    fn sl_r03_set_active_wallpaper_validation_safe_mode_and_dropped_rx() {
+        let seq = TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("vela_sl_r03_val_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_ext = dir.join("note.txt");
+        let good_ext = dir.join("clip.mp4");
+        std::fs::write(&bad_ext, b"text").unwrap();
+        std::fs::write(&good_ext, b"video").unwrap();
+
+        let shared = Mutex::new(EngineState::default());
+        let shutdown = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+
+        // Unsupported extension rejected without mutating EngineState.
+        let (r_bad, _) = handle_ipc_request(
+            IpcRequest::SetActiveWallpaper {
+                entry_id: "txt".into(),
+                source_path: bad_ext.to_string_lossy().into_owned(),
+                params: None,
+            },
+            &shared,
+            &tx,
+            &shutdown,
+        );
+        assert!(
+            matches!(r_bad, IpcResponse::Error { ref code, .. } if code == "unsupported_format")
+        );
+        assert!(shared.lock().unwrap().active_wallpapers.is_empty());
+
+        // Safe mode blocks activation without mutating EngineState.
+        shared.lock().unwrap().safe_mode = true;
+        let (r_safe, _) = handle_ipc_request(
+            IpcRequest::SetActiveWallpaper {
+                entry_id: "clip".into(),
+                source_path: good_ext.to_string_lossy().into_owned(),
+                params: None,
+            },
+            &shared,
+            &tx,
+            &shutdown,
+        );
+        assert!(matches!(r_safe, IpcResponse::Error { ref code, .. } if code == "safe_mode"));
+        assert!(shared.lock().unwrap().active_wallpapers.is_empty());
+        shared.lock().unwrap().safe_mode = false;
+
+        // Negative zero normalizes to +0.0.
+        let _ = handle_ipc_request(IpcRequest::SetMasterVolume(-0.0), &shared, &tx, &shutdown);
+        let _ = handle_ipc_request(IpcRequest::SetSharpness(-0.0), &shared, &tx, &shutdown);
+        assert_eq!(
+            shared.lock().unwrap().master_volume.to_bits(),
+            0.0f32.to_bits()
+        );
+
+        // Dropped cmd_rx returns shutting_down without mutating EngineState.
+        drop(rx);
+        let (r_down, _) = handle_ipc_request(IpcRequest::SetMuted(true), &shared, &tx, &shutdown);
+        assert!(matches!(r_down, IpcResponse::Error { ref code, .. } if code == "shutting_down"));
+        assert!(!shared.lock().unwrap().muted);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sl_r05_eight_combo_mutex_pipe_crash_state_matrix() {
+        let seq = TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_a =
+            std::env::temp_dir().join(format!("vela_sl_r05_a_{}_{seq}", std::process::id()));
+        let dir_b =
+            std::env::temp_dir().join(format!("vela_sl_r05_b_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // 1. Mutex held + stale dead pipe -> error; mutex held + pipe appears on boot attempt 12 -> Ok.
+        let mname = format!(r"Local\VelaSlR05Mutex_{}_{seq}", std::process::id());
+        let g1 = SingleInstanceGuard::acquire(&mname).unwrap();
+        assert!(g1.is_some());
+        assert!(SingleInstanceGuard::acquire(&mname).unwrap().is_none());
+        assert!(decide_mutex_conflict_result(false).is_err());
+        assert!(decide_mutex_conflict_result(true).is_ok());
+
+        let mut polls = 0usize;
+        assert!(wait_for_booting_pipe(16, Duration::ZERO, || {
+            polls += 1;
+            polls == 12
+        }));
+        assert_eq!(polls, 12);
+        drop(g1);
+
+        // 2. Live pipe check on isolated pipe (simulating shutdown/boot race with mutex free).
+        let pipe = format!(r"\\.\pipe\vela-sl-r05-pipe-{}_{seq}", std::process::id());
+        let shared = Arc::new(Mutex::new(EngineState::default()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::channel();
+        let server = spawn_ipc_server(pipe.clone(), Arc::clone(&shared), tx, Arc::clone(&shutdown));
+        assert!(ping_existing_daemon(&pipe));
+        let mut end = connect_with_retry(&pipe);
+        write_frame(&mut end, &IpcRequest::Shutdown).unwrap();
+        let _ = end.read_frame_timeout::<IpcResponse>(Duration::from_secs(1));
+        drop(end);
+        server.join().unwrap();
+
+        // 3. crash_state missing, corrupt, and read-only never panic or block boot; A/B dirs stay isolated.
+        let crash_a = dir_a.join(CRASH_STATE_FILE_NAME);
+        let crash_b = dir_b.join(CRASH_STATE_FILE_NAME);
+        let (_, o_missing) = evaluate_startup_crash_guard(&crash_a, "dx12", 100);
+        assert!(matches!(o_missing, CrashOutcome::StayOnCurrent { .. }));
+        assert!(!crash_b.exists());
+
+        std::fs::write(&crash_a, "{corrupt json").unwrap();
+        let (st_corrupt, o_corrupt) = evaluate_startup_crash_guard(&crash_a, "dx12", 200);
+        assert!(matches!(o_corrupt, CrashOutcome::StayOnCurrent { .. }));
+        assert_eq!(st_corrupt.active_backend, "dx12");
+
+        let mut perm = std::fs::metadata(&crash_a).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&crash_a, perm).unwrap();
+        let (st_ro, o_ro) = evaluate_startup_crash_guard(&crash_a, "dx12", 205);
+        assert_eq!(
+            o_ro,
+            CrashOutcome::DowngradeBackend {
+                from: "dx12".to_string(),
+                to: "vulkan".to_string()
+            }
+        );
+        assert_eq!(st_ro.active_backend, "vulkan");
+        assert!(st_ro.crash_timestamps_secs.is_empty());
+        // On-disk read-only file remains unmodified at the previous state.
+        let disk_ro = load_crash_state(&crash_a, "dx12").unwrap();
+        assert_eq!(disk_ro.active_backend, "dx12");
+        assert_eq!(disk_ro.crash_timestamps_secs, vec![200]);
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut rw = std::fs::metadata(&crash_a).unwrap().permissions();
+            rw.set_readonly(false);
+            let _ = std::fs::set_permissions(&crash_a, rw);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn sl_r05_crash_storm_10x_keeps_downgraded_backend_on_odd_boots_and_resets_cleanly() {
+        let seq = TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("vela_sl_r05_storm_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CRASH_STATE_FILE_NAME);
+
+        let expected = [
+            (RendererBackend::Auto, None, false),   // boot 1: stay dx12
+            (RendererBackend::Vulkan, None, false), // boot 2: downgrade -> vulkan
+            (RendererBackend::Vulkan, None, false), // boot 3: stay vulkan (must hold!)
+            (RendererBackend::Gl, None, false),     // boot 4: downgrade -> gl
+            (RendererBackend::Gl, None, false),     // boot 5: stay gl (must hold!)
+            (RendererBackend::Dx12, Some("dx12_warp"), false), // boot 6: downgrade -> dx12_warp
+            (RendererBackend::Dx12, Some("dx12_warp"), false), // boot 7: stay dx12_warp (must hold!)
+            (RendererBackend::Auto, None, true),               // boot 8: safe_mode
+            (RendererBackend::Auto, None, true),               // boot 9: stay safe_mode
+            (RendererBackend::Auto, None, true),               // boot 10: stay safe_mode
+        ];
+        let mut last_state = CrashGuardState::new("dx12");
+        for (i, (exp_renderer, exp_override, exp_safe)) in expected.into_iter().enumerate() {
+            let (st, outcome) = evaluate_startup_crash_guard(&path, "dx12", 1000 + i as u64);
+            let mut cfg = Config::default();
+            let ovr = apply_crash_outcome_to_config(&mut cfg, "dx12", &outcome);
+            let is_safe = matches!(outcome, CrashOutcome::EnterSafeMode { .. });
+            assert_eq!(cfg.graphics.renderer, exp_renderer, "boot {}", i + 1);
+            assert_eq!(ovr.as_deref(), exp_override, "boot {}", i + 1);
+            assert_eq!(is_safe, exp_safe, "boot {}", i + 1);
+            last_state = st;
+        }
+
+        // Intentional clean shutdown resets safe_mode and attempted_backends for next boot.
+        last_state.reset("dx12");
+        save_crash_state(&path, &last_state).unwrap();
+        let (after, after_out) = evaluate_startup_crash_guard(&path, "dx12", 2000);
+        assert!(!after.safe_mode);
+        assert_eq!(
+            after_out,
+            CrashOutcome::StayOnCurrent {
+                backend: "dx12".to_string()
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sl_r09_valid_pool_rotation_never_repeats_with_missing_items() {
+        use vela_core::library::{LibraryEntry, LibraryIndex};
+        use vela_core::package::PackageKind;
+        use vela_core::playlist::{Playlist, RotationInterval};
+
+        let dir = std::env::temp_dir().join(format!("vela_sl_r09_rot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lib = LibraryIndex::default();
+        for (id, missing) in [("a", false), ("b", true), ("c", false)] {
+            let p = dir.join(format!("{id}.png"));
+            if !missing {
+                std::fs::write(&p, b"png").unwrap();
+            }
+            lib.upsert(LibraryEntry {
+                id: id.to_string(),
+                title: id.to_string(),
+                author: String::new(),
+                kind: PackageKind::Image,
+                source_path: p,
+                package_dir: None,
+                preview_path: None,
+                default_fps: 30,
+                tags: Vec::new(),
+                favorite: false,
+                volume: 0.0,
+                speed: 1.0,
+                brightness: 0.0,
+                contrast: 1.0,
+                saturation: 1.0,
+                sharpness: 0.0,
+                fit_mode: vela_core::config::FitMode::Fill,
+                width: None,
+                height: None,
+                file_size_bytes: None,
+                missing,
+            });
+        }
+        let mut store = PlaylistStore {
+            playlists: vec![Playlist {
+                id: "p1".to_string(),
+                name: "P1".to_string(),
+                entry_ids: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+                interval: RotationInterval::Every15m,
+                shuffle: false,
+                schedules: Vec::new(),
+            }],
+            assignments: Vec::new(),
+        };
+
+        let mut idx = 0usize;
+        let mut seq = Vec::new();
+        for _ in 0..4 {
+            let (id, _) =
+                resolve_next_playlist_wallpaper_at(&store, &lib, 600, 1, &mut idx, 1).unwrap();
+            seq.push(id);
+        }
+        assert_eq!(seq, vec!["c", "a", "c", "a"]);
+
+        store.playlists[0].shuffle = true;
+        let mut idx_sh = 0usize;
+        let mut prev = "a".to_string();
+        for seed in 1..=20u64 {
+            let (id, _) =
+                resolve_next_playlist_wallpaper_at(&store, &lib, 600, 1, &mut idx_sh, seed)
+                    .unwrap();
+            assert_ne!(id, prev, "shuffle repeated {prev} at seed {seed}");
+            prev = id;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sl_r09_select_active_playlist_overnight_and_all_missing_guards() {
+        use vela_core::library::{LibraryEntry, LibraryIndex};
+        use vela_core::package::PackageKind;
+        use vela_core::playlist::{Playlist, RotationInterval, ScheduleRule};
+
+        let dir = std::env::temp_dir().join(format!("vela_sl_r09_sel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main_p = dir.join("main.png");
+        let night_p = dir.join("night.png");
+        std::fs::write(&main_p, b"png").unwrap();
+        std::fs::write(&night_p, b"png").unwrap();
+        let mut lib = LibraryIndex::default();
+        for (id, path, missing) in [
+            ("main", main_p, false),
+            ("night", night_p, false),
+            ("vanished", dir.join("gone.png"), false),
+        ] {
+            lib.upsert(LibraryEntry {
+                id: id.to_string(),
+                title: id.to_string(),
+                author: String::new(),
+                kind: PackageKind::Image,
+                source_path: path,
+                package_dir: None,
+                preview_path: None,
+                default_fps: 30,
+                tags: Vec::new(),
+                favorite: false,
+                volume: 0.0,
+                speed: 1.0,
+                brightness: 0.0,
+                contrast: 1.0,
+                saturation: 1.0,
+                sharpness: 0.0,
+                fit_mode: vela_core::config::FitMode::Fill,
+                width: None,
+                height: None,
+                file_size_bytes: None,
+                missing,
+            });
+        }
+        let store = PlaylistStore {
+            playlists: vec![
+                Playlist {
+                    id: "empty".to_string(),
+                    name: "Empty".to_string(),
+                    entry_ids: Vec::new(),
+                    interval: RotationInterval::Custom(0),
+                    shuffle: false,
+                    schedules: Vec::new(),
+                },
+                Playlist {
+                    id: "dead".to_string(),
+                    name: "Dead".to_string(),
+                    entry_ids: vec!["vanished".to_string()],
+                    interval: RotationInterval::Every1h,
+                    shuffle: true,
+                    schedules: Vec::new(),
+                },
+                Playlist {
+                    id: "p3".to_string(),
+                    name: "Live".to_string(),
+                    entry_ids: vec!["main".to_string()],
+                    interval: RotationInterval::Every1h,
+                    shuffle: false,
+                    schedules: vec![ScheduleRule {
+                        label: "SatNight".to_string(),
+                        start_minute: 22 * 60,
+                        end_minute: 6 * 60,
+                        entry_ids: vec!["night".to_string()],
+                        days_of_week: vec![6],
+                    }],
+                },
+            ],
+            assignments: Vec::new(),
+        };
+
+        let (m, d) = local_clock_minute_and_weekday();
+        assert!(m < 1440 && d <= 6);
+
+        // Sun 01:00 must match SatNight started on Saturday.
+        let (pl, key) = select_active_playlist_and_schedule(&store, &lib, 60, 0).unwrap();
+        assert_eq!(pl.id, "p3");
+        assert_eq!(key.as_deref(), Some("p3::SatNight"));
+
+        // Sat 01:00 must NOT match SatNight (falls back to main).
+        let (pl_sat, key_sat) = select_active_playlist_and_schedule(&store, &lib, 60, 6).unwrap();
+        assert_eq!(pl_sat.id, "p3");
+        assert!(key_sat.is_none());
+
+        // Single-entry playlist returns Some("night") deterministically without looping.
+        let mut idx = 0usize;
+        assert_eq!(
+            resolve_next_playlist_wallpaper_at(&store, &lib, 60, 0, &mut idx, 7).map(|(id, _)| id),
+            Some("night".to_string())
+        );
+
+        // All-missing playlist returns honest no_playlist error on IPC spam.
+        let dead_dir = dir.join("dead_app");
+        std::fs::create_dir_all(dead_dir.join("library")).unwrap();
+        let dead_store = PlaylistStore {
+            playlists: vec![store.playlists[1].clone()],
+            assignments: Vec::new(),
+        };
+        dead_store.save(&dead_dir.join("playlists.json")).unwrap();
+        lib.save(&dead_dir.join("library").join("library.json"))
+            .unwrap();
+        let shared = Mutex::new(EngineState::default());
+        let (tx, _rx) = mpsc::channel();
+        let shutdown = AtomicBool::new(false);
+        for _ in 0..5 {
+            let (resp, _) = handle_ipc_request_at(
+                IpcRequest::NextWallpaper,
+                &shared,
+                &tx,
+                &shutdown,
+                Some(&dead_dir),
+            );
+            assert!(matches!(resp, IpcResponse::Error { code, .. } if code == "no_playlist"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sl_r10_hotkey_mute_pause_ipc_and_lock_state_symmetry() {
+        let shared = Mutex::new(EngineState::default());
+        let (tx, rx) = mpsc::channel();
+        let shutdown = AtomicBool::new(false);
+
+        // ToggleMute flips shared.muted and emits matching DaemonCmd::SetMuted (ephemeral runtime).
+        let (r1, _) = handle_ipc_request(IpcRequest::ToggleMute, &shared, &tx, &shutdown);
+        assert_eq!(r1, IpcResponse::Ack);
+        assert!(shared.lock().unwrap().muted);
+        assert!(matches!(rx.try_recv(), Ok(DaemonCmd::SetMuted(true))));
+
+        let (r2, _) = handle_ipc_request(IpcRequest::ToggleMute, &shared, &tx, &shutdown);
+        assert_eq!(r2, IpcResponse::Ack);
+        assert!(!shared.lock().unwrap().muted);
+        assert!(matches!(rx.try_recv(), Ok(DaemonCmd::SetMuted(false))));
+
+        // SetPaused true/false stays symmetric with GetState.
+        let (rp1, _) = handle_ipc_request(IpcRequest::SetPaused(true), &shared, &tx, &shutdown);
+        assert_eq!(rp1, IpcResponse::Ack);
+        assert!(shared.lock().unwrap().paused);
+        assert!(matches!(rx.try_recv(), Ok(DaemonCmd::SetPaused(true))));
+
+        let (rp2, _) = handle_ipc_request(IpcRequest::SetPaused(false), &shared, &tx, &shutdown);
+        assert_eq!(rp2, IpcResponse::Ack);
+        assert!(!shared.lock().unwrap().paused);
+        assert!(matches!(rx.try_recv(), Ok(DaemonCmd::SetPaused(false))));
+
+        // Note for R11 coordination: LockPauseState enforces lock pause independently of manual_paused.
+        let mut lock = LockPauseState::default();
+        assert!(lock.on_session_lock(true, false));
+        assert!(lock.paused_by_lock);
+        assert!(!lock.on_session_unlock(true));
+        assert!(!lock.paused_by_lock);
+    }
+
+    #[test]
+    fn sl_r11_lock_reconcile_config_toggles_mid_lock() {
+        let mut lock = LockPauseState::default();
+        // Unlocked toggles are no-ops.
+        assert_eq!(lock.reconcile_config(false, false), LockReconcile::None);
+        assert_eq!(lock.reconcile_config(true, false), LockReconcile::None);
+
+        // Lock with pause_on_lock = true -> turn false mid-lock -> resumes cleanly.
+        assert!(lock.on_session_lock(true, false));
+        assert_eq!(lock.reconcile_config(false, false), LockReconcile::Resume);
+        assert!(!lock.paused_by_lock && lock.locked);
+
+        // Re-enable pause_on_lock mid-lock while not manually paused -> pauses cleanly.
+        assert_eq!(lock.reconcile_config(true, false), LockReconcile::Pause);
+        assert!(lock.paused_by_lock && lock.locked);
+
+        // Turn false mid-lock while manually paused -> clears flag without signaling Resume.
+        assert_eq!(lock.reconcile_config(false, true), LockReconcile::None);
+        assert!(!lock.paused_by_lock && lock.locked);
+
+        // Re-enable mid-lock while manually paused -> must NOT claim paused_by_lock.
+        assert_eq!(lock.reconcile_config(true, true), LockReconcile::None);
+        assert!(!lock.paused_by_lock && lock.locked);
+    }
+
+    #[test]
+    fn sl_r15_ipc_rejects_invalid_wgsl_without_mutating_state() {
+        let dir = std::env::temp_dir().join(format!("vela_sl_r15_ipc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid_wgsl = "\u{FEFF}@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { var p = array<vec2<f32>,3>(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0)); return vec4<f32>(p[i],0.0,1.0); } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.1,0.2,0.3,1.0); }";
+        let empty = dir.join("empty.wgsl");
+        std::fs::write(&empty, b"").unwrap();
+        let bin = dir.join("bin.wgsl");
+        std::fs::write(&bin, [0xFFu8, 0xFE, 0x00, 0x01]).unwrap();
+        let missing_fs = dir.join("no_fs.wgsl");
+        std::fs::write(
+            &missing_fs,
+            b"@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4(0.0); }",
+        )
+        .unwrap();
+        let huge = dir.join("huge.wgsl");
+        let mut huge_bytes = valid_wgsl.as_bytes().to_vec();
+        huge_bytes.resize((vela_core::package::MAX_WGSL_BYTES as usize) + 1, b' ');
+        std::fs::write(&huge, &huge_bytes).unwrap();
+        let ok = dir.join("ok.wgsl");
+        std::fs::write(&ok, valid_wgsl).unwrap();
+
+        let shared = Mutex::new(EngineState {
+            paused: true,
+            active_wallpapers: vec!["prev-wp".to_string()],
+            ..Default::default()
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shutdown = AtomicBool::new(false);
+
+        for bad in [&empty, &bin, &missing_fs, &huge] {
+            let (resp, _) = handle_ipc_request(
+                IpcRequest::SetActiveWallpaper {
+                    entry_id: "bad-sh".to_string(),
+                    source_path: bad.display().to_string(),
+                    params: None,
+                },
+                &shared,
+                &tx,
+                &shutdown,
+            );
+            assert!(
+                matches!(resp, IpcResponse::Error { ref code, .. } if code == "invalid_shader"),
+                "expected invalid_shader for {}, got {resp:?}",
+                bad.display()
+            );
+            assert!(rx.try_recv().is_err());
+            let st = shared.lock().unwrap();
+            assert_eq!(st.active_wallpapers, vec!["prev-wp".to_string()]);
+            assert!(st.paused);
+        }
+
+        let (resp, _) = handle_ipc_request(
+            IpcRequest::SetActiveWallpaper {
+                entry_id: "ok-sh".to_string(),
+                source_path: ok.display().to_string(),
+                params: None,
+            },
+            &shared,
+            &tx,
+            &shutdown,
+        );
+        assert_eq!(resp, IpcResponse::Ack);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DaemonCmd::SetActiveWallpaper { .. })
+        ));
+        let st = shared.lock().unwrap();
+        assert_eq!(st.active_wallpapers, vec!["ok-sh".to_string()]);
+        assert!(!st.paused);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sl_r16_reattach_backoff_and_shell_overlay_parity() {
+        assert_eq!(compute_reattach_backoff(0), Duration::from_millis(500));
+        assert_eq!(compute_reattach_backoff(1), Duration::from_millis(1000));
+        assert_eq!(compute_reattach_backoff(2), Duration::from_millis(2000));
+        assert_eq!(compute_reattach_backoff(3), Duration::from_millis(4000));
+        assert_eq!(compute_reattach_backoff(4), Duration::from_millis(5000));
+        assert_eq!(
+            compute_reattach_backoff(u32::MAX),
+            Duration::from_millis(5000)
+        );
+        assert!(crate::platform::desktop::is_shell_overlay_class(
+            "Windows.UI.Core.CoreWindow"
+        ));
+        assert!(crate::platform::desktop::is_shell_overlay_class(
+            "Shell_SecondaryTrayWnd"
+        ));
+        assert!(!crate::platform::desktop::is_shell_overlay_class(
+            "Chrome_WidgetWin_1"
+        ));
+    }
+
+    #[cfg(windows)]
+    fn query_self_process_counters() -> Result<(u32, u32, u64, u64), String> {
+        use std::os::windows::process::CommandExt;
+        let pid = std::process::id();
+        let script = format!(
+            "$p = Get-Process -Id {pid}; '{{0}},{{1}},{{2}},{{3}}' -f $p.HandleCount, $p.Threads.Count, $p.WorkingSet64, $p.PrivateMemorySize64"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| format!("powershell counter query failed: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut parts = Vec::new();
+        for s in text.trim().split(',') {
+            parts.push(
+                s.parse::<u64>()
+                    .map_err(|e| format!("invalid counter {s:?} in {text:?}: {e}"))?,
+            );
+        }
+        if parts.len() != 4 {
+            return Err(format!("unexpected counter output: {text:?}"));
+        }
+        Ok((parts[0] as u32, parts[1] as u32, parts[2], parts[3]))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sl_r20_soak_20_cycles_ipc_state_and_metrics() {
+        let seq = TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sl_r20_soak_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let lib_path = dir.join("library.json");
+        let pl_path = dir.join("playlists.json");
+        let wall_path = dir.join("wall.mp4");
+        std::fs::write(&wall_path, b"dummy").unwrap();
+
+        let mut base_cfg = Config::default();
+        base_cfg.audio.muted = true;
+        base_cfg.audio.master_volume = 0.0;
+        base_cfg.taskbar.style = vela_core::config::TaskbarStyle::Off;
+        base_cfg.general.start_with_windows = false;
+        vela_core::config::save_config(&cfg_path, &base_cfg).unwrap();
+        LibraryIndex::default().save(&lib_path).unwrap();
+        PlaylistStore::default().save(&pl_path).unwrap();
+
+        let mut samples = Vec::new();
+        for cycle in 1..=20u32 {
+            let cfg = vela_core::config::load_config(&cfg_path).unwrap();
+            let _lib = LibraryIndex::load(&lib_path).unwrap();
+            let _pl = PlaylistStore::load(&pl_path).unwrap();
+            assert!(cfg.audio.muted && cfg.audio.master_volume == 0.0);
+            assert!(!cfg.general.start_with_windows);
+
+            let pipe = format!(
+                r"\\.\pipe\vela-sl-r20-soak-{}-{seq}-{cycle}",
+                std::process::id()
+            );
+            let shared = Arc::new(Mutex::new(EngineState::default()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let server =
+                spawn_ipc_server(pipe.clone(), Arc::clone(&shared), tx, Arc::clone(&shutdown));
+
+            for req in [
+                IpcRequest::Ping,
+                IpcRequest::GetState,
+                IpcRequest::SetPaused(true),
+                IpcRequest::SetPaused(false),
+                IpcRequest::SetMuted(true),
+                IpcRequest::SetMasterVolume(0.0),
+                IpcRequest::UpdatePlaybackParams(PlaybackParams {
+                    speed: 1.5,
+                    brightness: 0.1,
+                    contrast: 1.1,
+                    saturation: 1.2,
+                    sharpness: 0.3,
+                    fit_mode: vela_core::config::FitMode::Fill,
+                }),
+                IpcRequest::ApplyConfig,
+                IpcRequest::SetActiveWallpaper {
+                    entry_id: "soak-item".to_string(),
+                    source_path: wall_path.to_string_lossy().into_owned(),
+                    params: None,
+                },
+                IpcRequest::NextWallpaper,
+            ] {
+                let mut c = connect_with_retry(&pipe);
+                write_frame(&mut c, &req).unwrap();
+                let _resp: IpcResponse = read_frame(&mut c).unwrap();
+                drop(c);
+            }
+            // Abrupt disconnect without frame.
+            let c_drop = connect_with_retry(&pipe);
+            drop(c_drop);
+
+            // Shutdown and measure stop latency <= 3s.
+            let stop_start = Instant::now();
+            let mut c_stop = connect_with_retry(&pipe);
+            write_frame(&mut c_stop, &IpcRequest::Shutdown).unwrap();
+            assert_eq!(
+                read_frame::<_, IpcResponse>(&mut c_stop).unwrap(),
+                IpcResponse::Ack
+            );
+            drop(c_stop);
+            server.join().unwrap();
+            let stop_ms = stop_start.elapsed().as_millis();
+            assert!(
+                stop_ms <= 3000,
+                "cycle {cycle} shutdown exceeded 3s: {stop_ms}ms"
+            );
+            while rx.try_recv().is_ok() {}
+
+            if matches!(cycle, 1 | 5 | 10 | 15 | 20) {
+                let (handles, threads, ws, priv_b) = query_self_process_counters().unwrap();
+                println!(
+                    "SOAK_CYCLE={cycle} HANDLES={handles} THREADS={threads} WS_MB={:.2} PRIV_MB={:.2} STOP_MS={stop_ms}",
+                    ws as f64 / (1024.0 * 1024.0),
+                    priv_b as f64 / (1024.0 * 1024.0)
+                );
+                samples.push((cycle, handles, threads, ws, priv_b));
+            }
+        }
+
+        let (_, h5, t5, _, _) = samples[1];
+        let (_, h20, t20, _, _) = samples[4];
+        assert!(
+            h20.saturating_sub(h5) <= 40,
+            "handle drift too high: c5={h5} c20={h20}"
+        );
+        assert!(
+            t20.saturating_sub(t5) <= 2,
+            "thread leak detected: c5={t5} c20={t20}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

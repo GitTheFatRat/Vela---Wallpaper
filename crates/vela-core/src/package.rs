@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,7 @@ use crate::error::VelaError;
 pub const MANIFEST_FILE_NAME: &str = "manifest.toml";
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 pub const MAX_PREVIEW_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_WGSL_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +126,29 @@ pub fn validate_package_id(raw: &str) -> Result<String, VelaError> {
     Ok(trimmed.to_string())
 }
 
+fn validate_asset_segment(raw: &str, segment: &str) -> Result<(), VelaError> {
+    let reason = if segment.is_empty() {
+        Some("empty path segment is not allowed")
+    } else if segment == "." || segment == ".." {
+        Some("relative dot segments are not allowed")
+    } else if segment.contains(':') {
+        Some("colon / Windows alternate data streams are not allowed")
+    } else if segment.ends_with([' ', '.']) {
+        Some("trailing spaces or dots in path segments are not allowed")
+    } else if is_windows_reserved_name(segment) {
+        Some("Windows reserved device names are not allowed")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Err(VelaError::InvalidAssetPath {
+            path: raw.to_string(),
+            reason: reason.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Validates a package-relative asset path against traversal, absolute, drive, and UNC forms.
 pub fn validate_relative_asset_path(raw: &str) -> Result<PathBuf, VelaError> {
     if raw.contains('\0') {
@@ -138,6 +163,12 @@ pub fn validate_relative_asset_path(raw: &str) -> Result<PathBuf, VelaError> {
         return Err(VelaError::InvalidAssetPath {
             path: raw.to_string(),
             reason: "path is empty".to_string(),
+        });
+    }
+    if raw.ends_with([' ', '.']) {
+        return Err(VelaError::InvalidAssetPath {
+            path: raw.to_string(),
+            reason: "trailing spaces or dots in path segments are not allowed".to_string(),
         });
     }
 
@@ -158,24 +189,7 @@ pub fn validate_relative_asset_path(raw: &str) -> Result<PathBuf, VelaError> {
 
     let mut clean = PathBuf::new();
     for segment in trimmed.split(['/', '\\']) {
-        if segment.is_empty() {
-            return Err(VelaError::InvalidAssetPath {
-                path: raw.to_string(),
-                reason: "empty path segment is not allowed".to_string(),
-            });
-        }
-        if segment == "." || segment == ".." {
-            return Err(VelaError::InvalidAssetPath {
-                path: raw.to_string(),
-                reason: "relative dot segments are not allowed".to_string(),
-            });
-        }
-        if is_windows_reserved_name(segment) {
-            return Err(VelaError::InvalidAssetPath {
-                path: raw.to_string(),
-                reason: "Windows reserved device names are not allowed".to_string(),
-            });
-        }
+        validate_asset_segment(raw, segment)?;
         clean.push(segment);
     }
 
@@ -204,8 +218,8 @@ pub fn parse_manifest_toml(bytes: &[u8]) -> Result<PackageManifest, VelaError> {
         reason: format!("manifest is not valid UTF-8: {err}"),
     })?;
 
-    let mut manifest: PackageManifest =
-        toml::from_str(text).map_err(|source| VelaError::PackageManifestParse {
+    let mut manifest: PackageManifest = toml::from_str(crate::config::strip_utf8_bom(text))
+        .map_err(|source| VelaError::PackageManifestParse {
             source: Box::new(source),
         })?;
 
@@ -232,31 +246,25 @@ pub fn parse_manifest_toml(bytes: &[u8]) -> Result<PackageManifest, VelaError> {
             ),
         });
     }
-    manifest.default_speed = if manifest.default_speed.is_finite() {
-        manifest.default_speed.clamp(0.5, 2.0)
-    } else {
-        1.0
+    if manifest.default_volume == 0.0 {
+        manifest.default_volume = 0.0;
+    }
+    if manifest.default_fps == 0 {
+        manifest.default_fps = default_fps();
+    }
+    let clamp_f32 = |v: f32, lo: f32, hi: f32, def: f32| {
+        let out = if v.is_finite() { v.clamp(lo, hi) } else { def };
+        if out == 0.0 {
+            0.0
+        } else {
+            out
+        }
     };
-    manifest.default_brightness = if manifest.default_brightness.is_finite() {
-        manifest.default_brightness.clamp(-0.5, 0.5)
-    } else {
-        0.0
-    };
-    manifest.default_contrast = if manifest.default_contrast.is_finite() {
-        manifest.default_contrast.clamp(0.5, 1.5)
-    } else {
-        1.0
-    };
-    manifest.default_saturation = if manifest.default_saturation.is_finite() {
-        manifest.default_saturation.clamp(0.0, 2.0)
-    } else {
-        1.0
-    };
-    manifest.default_sharpness = if manifest.default_sharpness.is_finite() {
-        manifest.default_sharpness.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    manifest.default_speed = clamp_f32(manifest.default_speed, 0.5, 2.0, 1.0);
+    manifest.default_brightness = clamp_f32(manifest.default_brightness, -0.5, 0.5, 0.0);
+    manifest.default_contrast = clamp_f32(manifest.default_contrast, 0.5, 1.5, 1.0);
+    manifest.default_saturation = clamp_f32(manifest.default_saturation, 0.0, 2.0, 1.0);
+    manifest.default_sharpness = clamp_f32(manifest.default_sharpness, 0.0, 1.0, 0.0);
 
     let _ = validate_relative_asset_path(&manifest.entry)?;
     if let Some(preview) = manifest.preview.take() {
@@ -268,6 +276,90 @@ pub fn parse_manifest_toml(bytes: &[u8]) -> Result<PackageManifest, VelaError> {
     }
 
     Ok(manifest)
+}
+
+/// Validates raw `.wgsl` bytes (size, UTF-8, no NUL, BOM strip, required entry points).
+pub fn validate_wgsl_bytes(bytes: &[u8]) -> Result<String, VelaError> {
+    let actual = bytes.len() as u64;
+    if actual == 0 {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: "WGSL shader file is empty".to_string(),
+        });
+    }
+    if actual > MAX_WGSL_BYTES {
+        return Err(VelaError::PackageFileTooLarge {
+            path: PathBuf::from("shader.wgsl"),
+            actual_bytes: actual,
+            limit_bytes: MAX_WGSL_BYTES,
+        });
+    }
+    if bytes.contains(&0) {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: "WGSL shader contains NUL bytes".to_string(),
+        });
+    }
+    let text = std::str::from_utf8(bytes).map_err(|err| VelaError::InvalidPackageManifest {
+        reason: format!("WGSL shader is not valid UTF-8: {err}"),
+    })?;
+    let stripped = crate::config::strip_utf8_bom(text);
+    if stripped.trim().is_empty() {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: "WGSL shader contains no code".to_string(),
+        });
+    }
+    if !stripped.contains("@vertex")
+        || !stripped.contains("@fragment")
+        || !stripped.contains("vs_main")
+        || !stripped.contains("fs_main")
+    {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: "WGSL shader must declare @vertex vs_main and @fragment fs_main".to_string(),
+        });
+    }
+    Ok(stripped.to_string())
+}
+
+/// Reads and validates a `.wgsl` file from disk within `MAX_WGSL_BYTES` (TOCTOU-safe read cap).
+pub fn read_and_validate_wgsl_file(path: &Path) -> Result<String, VelaError> {
+    let meta = fs::metadata(path).map_err(|source| VelaError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(VelaError::InvalidPackageAsset {
+            path: path.to_path_buf(),
+        });
+    }
+    if meta.len() > MAX_WGSL_BYTES {
+        return Err(VelaError::PackageFileTooLarge {
+            path: path.to_path_buf(),
+            actual_bytes: meta.len(),
+            limit_bytes: MAX_WGSL_BYTES,
+        });
+    }
+    let f = File::open(path).map_err(|source| VelaError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_WGSL_BYTES as usize));
+    f.take(MAX_WGSL_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|source| VelaError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    validate_wgsl_bytes(&buf).map_err(|err| match err {
+        VelaError::PackageFileTooLarge {
+            actual_bytes,
+            limit_bytes,
+            ..
+        } => VelaError::PackageFileTooLarge {
+            path: path.to_path_buf(),
+            actual_bytes,
+            limit_bytes,
+        },
+        other => other,
+    })
 }
 
 /// Validates an unpacked `.vela` package directory including symlink escape checks.
@@ -297,7 +389,11 @@ pub fn validate_package_dir(dir: &Path) -> Result<PackageManifest, VelaError> {
     let manifest = parse_manifest_toml(&manifest_bytes)?;
 
     let entry_rel = validate_relative_asset_path(&manifest.entry)?;
-    let _ = verify_contained_file(&canonical_root, &entry_rel, None)?;
+    let entry_max = (manifest.kind == PackageKind::Shader).then_some(MAX_WGSL_BYTES);
+    let entry_abs = verify_contained_file(&canonical_root, &entry_rel, entry_max)?;
+    if manifest.kind == PackageKind::Shader {
+        let _ = read_and_validate_wgsl_file(&entry_abs)?;
+    }
 
     if let Some(ref preview) = manifest.preview {
         let preview_rel = validate_relative_asset_path(preview)?;
@@ -324,13 +420,18 @@ fn verify_contained_file(
         });
     }
 
+    let actual_bytes = fs::metadata(&canonical_asset)
+        .map_err(|source| VelaError::Io {
+            path: canonical_asset.clone(),
+            source,
+        })?
+        .len();
+    if actual_bytes == 0 {
+        return Err(VelaError::InvalidPackageAsset {
+            path: canonical_asset,
+        });
+    }
     if let Some(limit_bytes) = max_bytes {
-        let actual_bytes = fs::metadata(&canonical_asset)
-            .map_err(|source| VelaError::Io {
-                path: canonical_asset.clone(),
-                source,
-            })?
-            .len();
         if actual_bytes > limit_bytes {
             return Err(VelaError::PackageFileTooLarge {
                 path: canonical_asset,

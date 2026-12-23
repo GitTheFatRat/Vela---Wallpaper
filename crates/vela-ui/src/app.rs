@@ -45,6 +45,7 @@ impl eframe::App for VelaUiApp {
         self.state.poll_boost_progress();
         self.state.poll_boost_meta();
         self.state.poll_optimize_progress();
+        self.state.poll_update_check();
         self.state.poll_thumbnails();
         self.state.refresh_engine_state(false);
         let boost_running = matches!(
@@ -56,6 +57,7 @@ impl eframe::App for VelaUiApp {
             || self.state.boost_rx.is_some()
             || self.state.boost_meta_rx.is_some()
             || self.state.optimize_running
+            || self.state.update_check_running
             || self.state.thumb_running
         {
             ui.ctx()
@@ -148,6 +150,14 @@ impl eframe::App for VelaUiApp {
                 {
                     self.state.start_engine();
                 }
+                if let Some(ref err) = self.state.engine_error {
+                    ui.add_space(4.0);
+                    let resp = ui.add(
+                        egui::Label::new(egui::RichText::new(err).color(palette.danger).size(11.0))
+                            .wrap(),
+                    );
+                    let _ = resp.on_hover_text(err);
+                }
             });
 
         if self.state.page == NavPage::Library && self.state.selected_entry_id.is_some() {
@@ -159,32 +169,41 @@ impl eframe::App for VelaUiApp {
                 });
         }
 
+        if let Some(ref msg) = self.state.status_message {
+            let color = if self.state.status_is_error {
+                palette.danger
+            } else {
+                palette.text_secondary
+            };
+            egui::Panel::bottom("vela_status_bar")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(palette.sidebar_bg)
+                        .inner_margin(egui::Margin::symmetric(CONTENT_PADDING as i8, 6)),
+                )
+                .show(ui, |ui| {
+                    let resp = ui.add(
+                        egui::Label::new(egui::RichText::new(msg).color(color).size(12.0))
+                            .truncate(),
+                    );
+                    let _ = resp.on_hover_text(msg);
+                });
+        }
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(palette.window_bg)
                     .inner_margin(CONTENT_PADDING),
             )
-            .show(ui, |ui| {
-                match self.state.page {
-                    NavPage::Library => pages::library::show(ui, &mut self.state),
-                    NavPage::Playlists => pages::playlists::show(ui, &mut self.state),
-                    NavPage::Displays | NavPage::Performance | NavPage::Graphics => {
-                        pages::settings::show(ui, &mut self.state);
-                    }
-                    NavPage::Addons => pages::addons::show(ui, &mut self.state),
-                    NavPage::Diagnostics => pages::diagnostics::show(ui, &mut self.state),
+            .show(ui, |ui| match self.state.page {
+                NavPage::Library => pages::library::show(ui, &mut self.state),
+                NavPage::Playlists => pages::playlists::show(ui, &mut self.state),
+                NavPage::Displays | NavPage::Performance | NavPage::Graphics => {
+                    pages::settings::show(ui, &mut self.state);
                 }
-
-                if let Some(ref msg) = self.state.status_message {
-                    ui.add_space(12.0);
-                    let color = if self.state.status_is_error {
-                        palette.danger
-                    } else {
-                        palette.text_secondary
-                    };
-                    ui.colored_label(color, msg);
-                }
+                NavPage::Addons => pages::addons::show(ui, &mut self.state),
+                NavPage::Diagnostics => pages::diagnostics::show(ui, &mut self.state),
             });
     }
 }
