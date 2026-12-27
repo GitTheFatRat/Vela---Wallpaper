@@ -412,6 +412,7 @@ mod imp {
                 "Windows EnableTransparency is 0; taskbar transparency may require Transparency effects enabled"
             );
         }
+        crate::platform::windows::taskbar_layout::apply_taskbar_layout(cfg);
         let Some(func) = load_set_wca() else {
             if !WARNED_UNAVAILABLE.swap(true, Ordering::Relaxed) {
                 tracing::warn!("SetWindowCompositionAttribute unavailable on this Windows build");
@@ -445,12 +446,12 @@ mod imp {
         }
     }
 
-    /// Returns whether the stored taskbar transparency config currently requires the keep-alive timer.
+    /// Returns whether the stored taskbar config requires the keep-alive timer.
     pub fn is_taskbar_effect_active() -> bool {
         CURRENT_CFG
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|c| c.style != TaskbarStyle::Off))
+            .and_then(|g| g.as_ref().map(TaskbarConfig::is_active))
             .unwrap_or(false)
     }
 
@@ -458,16 +459,17 @@ mod imp {
     pub fn reapply_taskbar_accent() {
         let snapshot = CURRENT_CFG.lock().ok().and_then(|g| g.clone());
         if let Some(cfg) = snapshot {
-            if cfg.style != TaskbarStyle::Off {
+            if cfg.is_active() {
                 apply_config_internal(&cfg);
             }
         }
     }
 
-    /// Restores every primary and secondary taskbar window to default Windows rendering.
+    /// Restores every primary and secondary taskbar window to default Windows rendering and layout.
     pub fn restore_all_taskbars() {
         let off = TaskbarConfig::default();
         apply_config_internal(&off);
+        crate::platform::windows::taskbar_layout::restore_taskbar_layout();
     }
 
     /// Stores the new config, applies immediately, and signals the tray window to toggle its keep-alive timer.
@@ -605,6 +607,7 @@ mod policy_tests {
             tint_color: [0, 0, 0],
             opacity: 0,
             opaque_when_maximized: true,
+            ..TaskbarConfig::default()
         };
         let mut captured = Vec::new();
         let max_mon1: HashSet<usize> = [101usize].into_iter().collect();

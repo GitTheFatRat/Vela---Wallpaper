@@ -88,6 +88,7 @@ fn truth_r5_taskbar_config_compat_clamp_invalid_tint_and_abgr_packing() {
         tint_color: tint,
         opacity: 50,
         opaque_when_maximized: true,
+        ..TaskbarConfig::default()
     };
     assert_eq!(resolve_monitor_taskbar_style(&tb, true), TaskbarStyle::Off);
     assert_eq!(

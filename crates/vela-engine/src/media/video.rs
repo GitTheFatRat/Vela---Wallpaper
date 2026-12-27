@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use vela_core::addons::{
-    build_ffprobe_fps_args, parse_ffmpeg_fps_line, parse_fps_rational,
+    build_ffprobe_video_meta_args, parse_ffmpeg_fps_line, parse_ffprobe_video_meta,
     parse_video_dimensions_from_stderr,
 };
 use vela_core::config::HwAccelMode;
@@ -675,12 +675,12 @@ pub fn probe_video_info_ex(
     if fps.is_none() {
         if let Some(ffprobe) = ffprobe_path {
             let mut pcmd = Command::new(ffprobe);
-            pcmd.args(build_ffprobe_fps_args(source))
+            pcmd.args(build_ffprobe_video_meta_args(source))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
             if let Some((raw_out, _)) = run_command_output_timeout(&mut pcmd, PROBE_TIMEOUT) {
                 let text = String::from_utf8_lossy(&raw_out);
-                fps = text.lines().find_map(parse_fps_rational);
+                fps = parse_ffprobe_video_meta(&text).2;
             }
         }
     }

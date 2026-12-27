@@ -50,6 +50,8 @@ pub struct LibraryEntry {
     #[serde(default)]
     pub file_size_bytes: Option<u64>,
     #[serde(default)]
+    pub catalog_id: Option<String>,
+    #[serde(default)]
     pub missing: bool,
 }
 
@@ -63,6 +65,17 @@ fn default_one() -> f32 {
 
 fn default_fps() -> u32 {
     60
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogMediaImport {
+    pub catalog_id: String,
+    pub title: String,
+    pub source_path: PathBuf,
+    pub preview_path: Option<PathBuf>,
+    pub fps: u32,
+    pub dimensions: Option<(u32, u32)>,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -110,6 +123,21 @@ fn sanitize_entry_fields(entry: &mut LibraryEntry) {
 
 /// Validates non-empty file size and basic magic/header bytes matching the declared media kind.
 pub fn validate_media_file_header(path: &Path, kind: PackageKind) -> Result<(), VelaError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    validate_media_file_header_for_ext(path, kind, &ext)
+}
+
+/// Validates non-empty file size and magic/header bytes against an explicit lowercase extension
+/// (useful when verifying staged `.part` files before atomic rename).
+pub(crate) fn validate_media_file_header_for_ext(
+    path: &Path,
+    kind: PackageKind,
+    ext: &str,
+) -> Result<(), VelaError> {
     use std::io::Read;
     let meta = fs::metadata(path).map_err(|source| VelaError::Io {
         path: path.to_path_buf(),
@@ -130,12 +158,8 @@ pub fn validate_media_file_header(path: &Path, kind: PackageKind) -> Result<(), 
         source,
     })?;
     let slice = &header[..n];
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let valid = match (kind, ext.as_str()) {
+    let ext_lower = ext.to_ascii_lowercase();
+    let valid = match (kind, ext_lower.as_str()) {
         (PackageKind::Video, "mp4" | "mov") => {
             slice.len() >= 8
                 && matches!(
@@ -159,7 +183,7 @@ pub fn validate_media_file_header(path: &Path, kind: PackageKind) -> Result<(), 
     if !valid {
         return Err(VelaError::InvalidPackageManifest {
             reason: format!(
-                "file header does not match '.{ext}' format: {}",
+                "file header does not match '.{ext_lower}' format: {}",
                 path.display()
             ),
         });
@@ -223,6 +247,93 @@ impl LibraryIndex {
         self.entries.iter_mut().find(|entry| entry.id == id)
     }
 
+    /// Finds a library entry linked to `catalog_id`.
+    pub fn find_by_catalog_id(&self, catalog_id: &str) -> Option<&LibraryEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.catalog_id.as_deref() == Some(catalog_id))
+    }
+
+    /// Registers or refreshes a verified remote catalog video entry, deduplicating by
+    /// canonical `source_path` or `catalog_id`.
+    pub fn upsert_catalog_media_entry(
+        &mut self,
+        import: CatalogMediaImport,
+    ) -> Result<LibraryEntry, VelaError> {
+        validate_media_file_header(&import.source_path, PackageKind::Video)?;
+        let clean_cat = crate::package::validate_package_id(&import.catalog_id)?;
+        let file_size_bytes = probe_file_size_bytes(&import.source_path);
+        let canon =
+            fs::canonicalize(&import.source_path).unwrap_or_else(|_| import.source_path.clone());
+        let existing_idx = self.entries.iter().position(|e| {
+            e.catalog_id.as_deref() == Some(clean_cat.as_str())
+                || fs::canonicalize(&e.source_path).unwrap_or_else(|_| e.source_path.clone())
+                    == canon
+        });
+        if let Some(idx) = existing_idx {
+            let entry = &mut self.entries[idx];
+            entry.catalog_id = Some(clean_cat);
+            entry.source_path = import.source_path;
+            entry.kind = PackageKind::Video;
+            if import.preview_path.is_some() {
+                entry.preview_path = import.preview_path;
+            }
+            if let Some((w, h)) = import.dimensions {
+                if w > 0 && h > 0 {
+                    entry.width = Some(w);
+                    entry.height = Some(h);
+                }
+            }
+            if import.fps > 0 {
+                entry.default_fps = import.fps;
+            }
+            entry.file_size_bytes = file_size_bytes;
+            entry.missing = false;
+            sanitize_entry_fields(entry);
+            return Ok(entry.clone());
+        }
+        let existing_ids: Vec<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
+        let id = if existing_ids.contains(&clean_cat.as_str()) {
+            generate_unique_slug(&clean_cat, &existing_ids)
+        } else {
+            clean_cat.clone()
+        };
+        let (width, height) = import
+            .dimensions
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map_or((None, None), |(w, h)| (Some(w), Some(h)));
+        let entry = LibraryEntry {
+            id,
+            title: import.title,
+            author: String::new(),
+            kind: PackageKind::Video,
+            source_path: import.source_path,
+            package_dir: None,
+            preview_path: import.preview_path,
+            tags: import.tags,
+            favorite: false,
+            volume: 0.0,
+            speed: 1.0,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            sharpness: 0.0,
+            fit_mode: crate::config::FitMode::Fill,
+            default_fps: if import.fps > 0 {
+                import.fps
+            } else {
+                default_fps()
+            },
+            width,
+            height,
+            file_size_bytes,
+            catalog_id: Some(clean_cat),
+            missing: false,
+        };
+        self.upsert(entry.clone());
+        Ok(entry)
+    }
+
     /// Validates an unpacked `.vela` directory and adds/updates it in the library index.
     pub fn import_package_dir(&mut self, dir: &Path) -> Result<LibraryEntry, VelaError> {
         let manifest = validate_package_dir(dir)?;
@@ -267,6 +378,7 @@ impl LibraryIndex {
             width: None,
             height: None,
             file_size_bytes,
+            catalog_id: None,
             missing: false,
         };
         self.upsert(entry.clone());
@@ -325,6 +437,7 @@ impl LibraryIndex {
             width: None,
             height: None,
             file_size_bytes,
+            catalog_id: None,
             missing: false,
         };
         self.upsert(entry.clone());
@@ -658,6 +771,7 @@ mod tests {
             width: None,
             height: None,
             file_size_bytes: None,
+            catalog_id: None,
             missing: false,
         });
         index.upsert(LibraryEntry {
@@ -681,6 +795,7 @@ mod tests {
             width: None,
             height: None,
             file_size_bytes: None,
+            catalog_id: None,
             missing: false,
         });
 
@@ -824,6 +939,7 @@ preview = "preview.png"
             width: Some(3840),
             height: Some(2160),
             file_size_bytes: Some(66_794_291),
+            catalog_id: None,
             missing: false,
         };
         assert_eq!(
@@ -913,7 +1029,7 @@ preview = "preview.png"
         cfg.taskbar.opacity = 250;
         cfg.normalize();
         assert_eq!(cfg.audio.master_volume, 0.5);
-        assert_eq!(cfg.performance.max_fps, 240);
+        assert_eq!(cfg.performance.max_fps, 300);
         assert_eq!(cfg.performance.occlusion_fps, 1);
         assert_eq!(cfg.taskbar.opacity, 100);
 

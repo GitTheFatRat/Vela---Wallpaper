@@ -10,12 +10,18 @@ use crate::error::VelaError;
 
 const DEFAULT_MASTER_VOLUME: f32 = 0.5;
 const DEFAULT_MAX_FPS: u32 = 60;
+pub const VIDEO_FPS_HEADROOM: u32 = 20;
+pub const MAX_CONFIGURED_FPS: u32 = 300;
+const MIN_EFFECTIVE_MATCH_FPS: u32 = 30;
+const MIN_VALID_VIDEO_FPS: f64 = 1.0;
+const MAX_VALID_VIDEO_FPS: f64 = 240.0;
 const DEFAULT_OCCLUSION_FPS: u32 = 30;
 const DEFAULT_CROSSFADE_MS: u32 = 400;
 const DEFAULT_BOOST_CACHE_MAX_MB: u64 = 5120;
 const DEFAULT_GPU_PREFERENCE: &str = "auto";
 const DEFAULT_ADDONS_DIR: &str = "tools";
 const DEFAULT_CACHE_DIR: &str = "cache";
+pub const DEFAULT_CATALOG_REPO: &str = "GitTheFatRat/video";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -48,6 +54,14 @@ pub struct TaskbarConfig {
     pub tint_color: [u8; 3],
     pub opacity: u8,
     pub opaque_when_maximized: bool,
+    pub center_icons: bool,
+    pub hide_start_button: bool,
+    pub hide_search: bool,
+    pub hide_task_view: bool,
+    pub hide_tray_icons: bool,
+    pub hide_clock: bool,
+    pub hide_action_center: bool,
+    pub hide_show_desktop: bool,
 }
 
 impl Default for TaskbarConfig {
@@ -57,7 +71,31 @@ impl Default for TaskbarConfig {
             tint_color: [0, 0, 0],
             opacity: 0,
             opaque_when_maximized: false,
+            center_icons: false,
+            hide_start_button: false,
+            hide_search: false,
+            hide_task_view: false,
+            hide_tray_icons: false,
+            hide_clock: false,
+            hide_action_center: false,
+            hide_show_desktop: false,
         }
+    }
+}
+
+impl TaskbarConfig {
+    pub fn has_any_hidden_element(&self) -> bool {
+        self.hide_start_button
+            || self.hide_search
+            || self.hide_task_view
+            || self.hide_tray_icons
+            || self.hide_clock
+            || self.hide_action_center
+            || self.hide_show_desktop
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.style != TaskbarStyle::Off || self.center_icons || self.has_any_hidden_element()
     }
 }
 
@@ -179,6 +217,10 @@ pub enum VideoBackendMode {
 pub struct PerformanceConfig {
     pub pause_mode: PauseMode,
     pub adaptive_fps: bool,
+    #[serde(default = "default_true")]
+    pub match_video_fps: bool,
+    #[serde(default)]
+    pub unlimited_fps: bool,
     pub max_fps: u32,
     pub battery_pause: bool,
     pub battery_saver_pause: bool,
@@ -194,11 +236,60 @@ fn default_true() -> bool {
     true
 }
 
+/// Computes the effective FPS cap for playback pacing without mutating `config.performance.max_fps`.
+///
+/// When `match_video_fps` is enabled and `source_fps` is a finite rate in `1.0..=240.0`,
+/// returns `(ceil(source_fps) + VIDEO_FPS_HEADROOM)` clamped to `30..=300` without capping
+/// against `configured_max_fps`. Otherwise returns `configured_max_fps.min(MAX_CONFIGURED_FPS)`.
+pub fn compute_effective_max_fps(
+    configured_max_fps: u32,
+    match_video_fps: bool,
+    source_fps: Option<f64>,
+) -> u32 {
+    let fallback = configured_max_fps.min(MAX_CONFIGURED_FPS);
+    if !match_video_fps {
+        return fallback;
+    }
+    let Some(fps) = source_fps else {
+        return fallback;
+    };
+    if !fps.is_finite() || !(MIN_VALID_VIDEO_FPS..=MAX_VALID_VIDEO_FPS).contains(&fps) {
+        return fallback;
+    }
+    let matched = (fps.ceil() as u32).saturating_add(VIDEO_FPS_HEADROOM);
+    matched.clamp(MIN_EFFECTIVE_MATCH_FPS, MAX_CONFIGURED_FPS)
+}
+
+/// Returns `true` when app-level FPS capping is disabled (`unlimited_fps = true` or `max_fps = 0`).
+pub fn is_unlimited_fps_requested(unlimited_fps: bool, configured_max_fps: u32) -> bool {
+    unlimited_fps || configured_max_fps == 0
+}
+
+/// Returns `None` when app-level FPS capping is disabled (`unlimited_fps` or `max_fps == 0`),
+/// otherwise returns the active cap from `compute_effective_max_fps`.
+pub fn resolve_configured_fps_cap(
+    unlimited_fps: bool,
+    configured_max_fps: u32,
+    match_video_fps: bool,
+    source_fps: Option<f64>,
+) -> Option<u32> {
+    if is_unlimited_fps_requested(unlimited_fps, configured_max_fps) {
+        return None;
+    }
+    Some(compute_effective_max_fps(
+        configured_max_fps,
+        match_video_fps,
+        source_fps,
+    ))
+}
+
 impl Default for PerformanceConfig {
     fn default() -> Self {
         Self {
             pause_mode: PauseMode::default(),
             adaptive_fps: true,
+            match_video_fps: true,
+            unlimited_fps: false,
             max_fps: DEFAULT_MAX_FPS,
             battery_pause: true,
             battery_saver_pause: true,
@@ -315,7 +406,13 @@ pub struct GeneralConfig {
     pub check_updates: bool,
     #[serde(default)]
     pub update_repo: Option<String>,
+    #[serde(default = "default_catalog_repo")]
+    pub catalog_repo: Option<String>,
     pub tray_hotkeys: BTreeMap<String, String>,
+}
+
+fn default_catalog_repo() -> Option<String> {
+    Some(DEFAULT_CATALOG_REPO.to_string())
 }
 
 impl Default for GeneralConfig {
@@ -326,6 +423,7 @@ impl Default for GeneralConfig {
             start_with_windows: false,
             check_updates: true,
             update_repo: None,
+            catalog_repo: default_catalog_repo(),
             tray_hotkeys: BTreeMap::new(),
         }
     }
@@ -345,7 +443,7 @@ impl Config {
             self.performance.occlusion_fps = 1;
         }
         self.performance.occlusion_fps = self.performance.occlusion_fps.clamp(1, 120);
-        self.performance.max_fps = self.performance.max_fps.min(240);
+        self.performance.max_fps = self.performance.max_fps.min(MAX_CONFIGURED_FPS);
         self.display.crossfade_ms = self.display.crossfade_ms.min(5000);
         self.taskbar.opacity = self.taskbar.opacity.min(100);
 
@@ -386,6 +484,13 @@ impl Config {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        self.general.catalog_repo = self
+            .general
+            .catalog_repo
+            .as_deref()
+            .map(str::trim)
             .map(str::to_string);
     }
 }
@@ -698,6 +803,98 @@ mod tests {
         assert_eq!(
             build_taskbar_accent_policy(TaskbarStyle::Acrylic, [0x11, 0x22, 0x33], 0),
             (4, 0x0133_2211)
+        );
+        assert!(cfg.taskbar.is_active());
+        assert!(!cfg.taskbar.has_any_hidden_element());
+
+        let mut layout_only = TaskbarConfig::default();
+        assert!(!layout_only.is_active());
+        layout_only.center_icons = true;
+        assert!(layout_only.is_active());
+        assert!(!layout_only.has_any_hidden_element());
+        layout_only.center_icons = false;
+        layout_only.hide_clock = true;
+        assert!(layout_only.has_any_hidden_element());
+        assert!(layout_only.is_active());
+    }
+
+    #[test]
+    fn compute_effective_max_fps_covers_rates_fallbacks_and_compat() {
+        for (src, expected) in [
+            (24.0, 44),
+            (29.97, 50),
+            (60.0, 80),
+            (100.0, 120),
+            (144.0, 164),
+            (240.0, 260),
+            (1.0, 30),
+        ] {
+            assert_eq!(
+                compute_effective_max_fps(60, true, Some(src)),
+                expected,
+                "source_fps={src}"
+            );
+        }
+        for bad in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(1000.0),
+            Some(90_000.0),
+        ] {
+            assert_eq!(compute_effective_max_fps(60, true, bad), 60, "bad={bad:?}");
+        }
+        assert_eq!(compute_effective_max_fps(60, false, Some(100.0)), 60);
+        assert_eq!(compute_effective_max_fps(280, false, Some(100.0)), 280);
+        assert_eq!(compute_effective_max_fps(999, false, None), 300);
+
+        let temp = TempDir::new("match_video_fps_compat");
+        let cfg_path = temp.path().join("config.toml");
+        fs::write(&cfg_path, "[performance]\nmax_fps = 280\n").unwrap();
+        let mut loaded = load_config(&cfg_path).unwrap();
+        assert!(loaded.performance.match_video_fps);
+        assert_eq!(loaded.performance.max_fps, 280);
+        loaded.performance.max_fps = 999;
+        loaded.normalize();
+        assert_eq!(loaded.performance.max_fps, 300);
+    }
+
+    #[test]
+    fn unlimited_fps_defaults_false_disables_cap_and_restores_previous_mode() {
+        let temp = TempDir::new("unlimited_fps_compat");
+        let cfg_path = temp.path().join("config.toml");
+        fs::write(&cfg_path, "[performance]\nmax_fps = 60\n").unwrap();
+        let loaded = load_config(&cfg_path).unwrap();
+        assert!(!loaded.performance.unlimited_fps);
+        assert_eq!(
+            resolve_configured_fps_cap(
+                loaded.performance.unlimited_fps,
+                loaded.performance.max_fps,
+                loaded.performance.match_video_fps,
+                Some(100.0),
+            ),
+            Some(120)
+        );
+        // Enabling unlimited removes cap completely (even with match_video_fps = true).
+        assert_eq!(
+            resolve_configured_fps_cap(true, 60, true, Some(100.0)),
+            None
+        );
+        // Legacy max_fps = 0 also disables cap safely.
+        assert_eq!(
+            resolve_configured_fps_cap(false, 0, true, Some(100.0)),
+            None
+        );
+        // Disabling unlimited restores match_video_fps or manual max_fps.
+        assert_eq!(
+            resolve_configured_fps_cap(false, 60, true, Some(100.0)),
+            Some(120)
+        );
+        assert_eq!(
+            resolve_configured_fps_cap(false, 60, false, Some(100.0)),
+            Some(60)
         );
     }
 }

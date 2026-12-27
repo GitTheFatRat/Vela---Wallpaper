@@ -73,12 +73,16 @@ fn show_playlist_item(
     playlist: &mut Playlist,
     library_choices: &[(String, String)],
     catalog: &vela_core::i18n::Catalog,
+    palette: Palette,
 ) -> (bool, bool) {
     let mut dirty = false;
     let mut delete_me = false;
     ui.separator();
     ui.horizontal(|ui| {
-        ui.strong(&playlist.name);
+        ui.colored_label(
+            palette.text_primary,
+            egui::RichText::new(&playlist.name).strong(),
+        );
         if ui.small_button(catalog.t("playlists.delete")).clicked() {
             delete_me = true;
         }
@@ -423,10 +427,14 @@ fn show_monitor_assignments_section(
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         let assign_count = state.playlist_store.assignments.len().to_string();
-        ui.strong(state.catalog.t_args(
-            "playlists.monitor_assign_summary",
-            &[("count", &assign_count)],
-        ));
+        ui.colored_label(
+            palette.text_primary,
+            egui::RichText::new(state.catalog.t_args(
+                "playlists.monitor_assign_summary",
+                &[("count", &assign_count)],
+            ))
+            .strong(),
+        );
         ui.add_space(4.0);
         if state.playlist_store.assignments.is_empty() {
             ui.colored_label(
@@ -536,7 +544,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
             let mut delete_idx: Option<usize> = None;
             for (idx, playlist) in state.playlist_store.playlists.iter_mut().enumerate() {
                 let (item_dirty, item_del) =
-                    show_playlist_item(ui, playlist, &library_choices, &state.catalog);
+                    show_playlist_item(ui, playlist, &library_choices, &state.catalog, palette);
                 dirty |= item_dirty;
                 if item_del {
                     delete_idx = Some(idx);

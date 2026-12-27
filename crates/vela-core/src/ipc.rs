@@ -86,6 +86,16 @@ pub struct EngineState {
     pub muted: bool,
     pub master_volume: f32,
     pub active_backend: String,
+    #[serde(default)]
+    pub renderer_backend: String,
+    #[serde(default)]
+    pub adapter_name: String,
+    #[serde(default)]
+    pub source_video_fps: Option<f64>,
+    #[serde(default)]
+    pub effective_max_fps: Option<u32>,
+    #[serde(default)]
+    pub unlimited_fps: bool,
     pub tier: HardwareTier,
     pub safe_mode: bool,
     pub active_wallpapers: Vec<String>,
@@ -100,6 +110,11 @@ impl Default for EngineState {
             muted: false,
             master_volume: 0.5,
             active_backend: String::new(),
+            renderer_backend: String::new(),
+            adapter_name: String::new(),
+            source_video_fps: None,
+            effective_max_fps: None,
+            unlimited_fps: false,
             tier: HardwareTier::Medium,
             safe_mode: false,
             active_wallpapers: Vec::new(),
@@ -252,6 +267,11 @@ mod tests {
             muted: false,
             master_volume: 0.6,
             active_backend: "dx12".to_string(),
+            renderer_backend: "dx12".to_string(),
+            adapter_name: "Test GPU".to_string(),
+            source_video_fps: Some(60.0),
+            effective_max_fps: Some(80),
+            unlimited_fps: false,
             tier: HardwareTier::High,
             safe_mode: false,
             active_wallpapers: vec!["rain-window".to_string()],

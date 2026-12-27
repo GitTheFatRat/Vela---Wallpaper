@@ -47,8 +47,28 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
         ui.label(state.catalog.t("diagnostics.active_backend"));
         ui.monospace(backend_label);
     });
+    let effective_line = crate::pages::settings::format_effective_max_fps_line(
+        &state.catalog,
+        if state.daemon_connected {
+            state.engine_unlimited_fps
+        } else {
+            state.config.performance.unlimited_fps
+        },
+        state.config.performance.match_video_fps,
+        state.config.performance.max_fps,
+        state.engine_source_video_fps,
+        state.engine_effective_max_fps,
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(state.catalog.t("settings.performance.effective_max_fps"));
+        ui.monospace(effective_line);
+    });
     ui.add_space(10.0);
+    show_diagnostic_actions(ui, state);
+    show_updates_section(ui, state);
+}
 
+fn show_diagnostic_actions(ui: &mut egui::Ui, state: &mut UiState) {
     if ui
         .button(
             state
@@ -103,7 +123,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
             }
         }
     }
+}
 
+fn show_updates_section(ui: &mut egui::Ui, state: &mut UiState) {
     ui.separator();
     ui.horizontal_wrapped(|ui| {
         ui.label(state.catalog.t("diagnostics.update_repo"));

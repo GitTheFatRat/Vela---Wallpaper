@@ -23,7 +23,7 @@ ffmpeg-next = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_UI_Accessibility", "Win32_System_Ole"] }
 
 [lints]
 workspace = true

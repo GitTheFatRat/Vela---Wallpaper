@@ -149,6 +149,7 @@ fn sl_r01_export_package_sanitizes_nan_inf_and_zero_fps() {
         width: None,
         height: None,
         file_size_bytes: None,
+        catalog_id: None,
         missing: false,
     };
     export_package_dir(&entry, &out_dir).expect("export must sanitize NaN/Inf/0fps cleanly");
@@ -321,6 +322,7 @@ fn sl_r01_concurrent_saves_do_not_collide_on_tmp_or_corrupt_files() {
                     width: None,
                     height: None,
                     file_size_bytes: None,
+                    catalog_id: None,
                     missing: false,
                 });
                 let _ = lib.save(&lp);

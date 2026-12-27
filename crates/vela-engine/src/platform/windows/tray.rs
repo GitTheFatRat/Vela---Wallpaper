@@ -606,6 +606,7 @@ mod imp {
         if reapply_accent {
             LAST_TASKBAR_CREATED_MS.store(now_ms, Ordering::Release);
             HAS_TASKBAR_CREATED.store(true, Ordering::Release);
+            crate::platform::windows::taskbar_layout::on_taskbar_created();
             crate::platform::windows::taskbar_accent::reapply_taskbar_accent();
         }
     }

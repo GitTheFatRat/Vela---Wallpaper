@@ -32,7 +32,9 @@ fn qa_r9_redact_handles_win_mixed_case_forward_slash_linux_and_5000_log_cap() {
     let logs: Vec<String> = (0..5000)
         .map(|i| format!(r"line {i}: C:\Users\gitth\Desktop\clip_{i}.mp4"))
         .collect();
-    let cfg = Config::default();
+    let mut cfg = Config::default();
+    // Clear public default catalog_repo ("GitTheFatRat/video") whose owner name shares prefix "gitth".
+    cfg.general.catalog_repo = None;
     let report = build_system_report(SystemReportInput {
         adapter_name: "RTX 3060",
         driver_info: "1.0",

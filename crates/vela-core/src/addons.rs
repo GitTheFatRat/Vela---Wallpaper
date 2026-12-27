@@ -17,8 +17,11 @@ pub const FFMPEG_RELEASE_API: &str =
     "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest";
 pub const RIFE_RELEASE_API: &str =
     "https://api.github.com/repos/nihui/rife-ncnn-vulkan/releases/latest";
+pub const REALESRGAN_RELEASE_API: &str =
+    "https://api.github.com/repos/xinntao/Real-ESRGAN/releases?per_page=20";
 pub const HTTP_USER_AGENT: &str = "Vela";
 pub const MAX_ADDON_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_REALESRGAN_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_GITHUB_JSON_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_HTTP_REDIRECTS: usize = 5;
 pub const MAX_ZIP_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
@@ -48,7 +51,7 @@ pub fn build_http_config() -> HttpConfig {
         .build()
 }
 
-fn extract_url_authority(https_url: &str) -> Option<&str> {
+pub(crate) fn extract_url_authority(https_url: &str) -> Option<&str> {
     let rest = https_url.get(8..)?;
     let authority = rest.split(['/', '?', '#']).next()?;
     if authority.is_empty() || authority.contains('@') {
@@ -96,6 +99,24 @@ pub fn validate_github_html_url(raw: &str) -> Result<String, VelaError> {
     Ok(clean)
 }
 
+/// Validates an `https://` URL strictly against GitHub Release asset hosts.
+pub fn validate_github_release_asset_url(raw: &str) -> Result<String, VelaError> {
+    let clean = validate_https_url(raw)?;
+    let host = extract_url_authority(&clean)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let allowed = matches!(
+        host.as_str(),
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    ) || host.ends_with(".github.com");
+    if !allowed {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!("release asset URL host '{host}' is not allowed"),
+        });
+    }
+    Ok(clean)
+}
+
 /// Resolves a redirect `Location` against the current `https://` URL while rejecting downgrades.
 pub fn resolve_https_redirect(current_url: &str, location: &str) -> Result<String, VelaError> {
     let loc = location.trim();
@@ -122,6 +143,7 @@ pub fn build_http_agent() -> Agent {
 pub enum AddonKind {
     Ffmpeg,
     RifeNcnnVulkan,
+    RealEsrgan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +253,14 @@ pub fn default_runtime_specs() -> Vec<AddonSpec> {
             release_api_url: RIFE_RELEASE_API.to_string(),
             exe_rel_path: format!("rife-ncnn-vulkan{exe_suffix}"),
             system_exe_name: format!("rife-ncnn-vulkan{exe_suffix}"),
+        },
+        AddonSpec {
+            id: "realesrgan".to_string(),
+            kind: AddonKind::RealEsrgan,
+            version: String::new(),
+            release_api_url: REALESRGAN_RELEASE_API.to_string(),
+            exe_rel_path: format!("realesrgan-ncnn-vulkan{exe_suffix}"),
+            system_exe_name: format!("realesrgan-ncnn-vulkan{exe_suffix}"),
         },
     ]
 }
@@ -449,7 +479,130 @@ pub fn resolve_rife_asset_from_release_json(
     })
 }
 
-fn format_http_error(url: &str, err: ureq::Error) -> VelaError {
+fn extract_realesrgan_from_release(
+    release: &serde_json::Value,
+) -> Result<Option<ResolvedReleaseAsset>, VelaError> {
+    let tag_name = release
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("latest")
+        .to_string();
+    let Some(assets) = release.get("assets").and_then(serde_json::Value::as_array) else {
+        return Ok(None);
+    };
+    let Some(chosen) = assets.iter().find(|a| {
+        let name = a
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        name.contains("realesrgan-ncnn-vulkan")
+            && name.contains("windows")
+            && name.ends_with(".zip")
+    }) else {
+        return Ok(None);
+    };
+    let asset_name = chosen
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let raw_url = chosen
+        .get("browser_download_url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let download_url = validate_github_release_asset_url(raw_url)?;
+    let size_bytes = chosen
+        .get("size")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if size_bytes > MAX_REALESRGAN_DOWNLOAD_BYTES {
+        return Err(VelaError::PackageFileTooLarge {
+            path: PathBuf::from(&asset_name),
+            actual_bytes: size_bytes,
+            limit_bytes: MAX_REALESRGAN_DOWNLOAD_BYTES,
+        });
+    }
+    let (sha256_hex, checksum_source) = match parse_digest_field(chosen) {
+        Some(hex) => (Some(hex), ChecksumSource::AssetDigest),
+        None => (None, ChecksumSource::None),
+    };
+    Ok(Some(ResolvedReleaseAsset {
+        tag_name,
+        asset_name,
+        download_url,
+        size_bytes,
+        sha256_hex,
+        checksum_source,
+    }))
+}
+
+fn summarize_release_entry(release: &serde_json::Value) -> String {
+    let tag = release
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let count = release
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    format!("{tag} ({count} assets)")
+}
+
+/// Selects the Windows zip asset for `xinntao/Real-ESRGAN` (`realesrgan-ncnn-vulkan`) from either
+/// a single release object or a `/releases` array (skipping drafts and prereleases), with strict
+/// GitHub Releases host allowlist and size cap (`<= 128 MiB`).
+pub fn resolve_realesrgan_asset_from_release_json(
+    json_str: &str,
+) -> Result<ResolvedReleaseAsset, VelaError> {
+    let root: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|source| VelaError::IpcJson { source })?;
+    let mut checked = Vec::new();
+    match &root {
+        serde_json::Value::Array(releases) => {
+            for rel in releases {
+                let is_draft = rel
+                    .get("draft")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let is_pre = rel
+                    .get("prerelease")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if is_draft || is_pre {
+                    continue;
+                }
+                if let Some(asset) = extract_realesrgan_from_release(rel)? {
+                    return Ok(asset);
+                }
+                if checked.len() < 8 {
+                    checked.push(summarize_release_entry(rel));
+                }
+            }
+        }
+        serde_json::Value::Object(_) => {
+            if let Some(asset) = extract_realesrgan_from_release(&root)? {
+                return Ok(asset);
+            }
+            checked.push(summarize_release_entry(&root));
+        }
+        _ => {
+            return Err(VelaError::InvalidPackageManifest {
+                reason: "GitHub release JSON must be an object or array".to_string(),
+            });
+        }
+    }
+    let detail = if checked.is_empty() {
+        "no non-draft releases returned".to_string()
+    } else {
+        checked.join(", ")
+    };
+    Err(VelaError::InvalidPackageManifest {
+        reason: format!("no Windows zip asset found in Real-ESRGAN release (checked: {detail})"),
+    })
+}
+
+pub(crate) fn format_http_error(url: &str, err: ureq::Error) -> VelaError {
     let reason = match err {
         ureq::Error::StatusCode(403) | ureq::Error::StatusCode(429) => {
             "GitHub API rate limit reached (403/429). Retry later or use Locate.".to_string()
@@ -466,7 +619,11 @@ fn format_http_error(url: &str, err: ureq::Error) -> VelaError {
     VelaError::InvalidPackageManifest { reason }
 }
 
-fn read_bounded_string(reader: impl Read, max_bytes: u64, url: &str) -> Result<String, VelaError> {
+pub(crate) fn read_bounded_string(
+    reader: impl Read,
+    max_bytes: u64,
+    url: &str,
+) -> Result<String, VelaError> {
     let mut buf = Vec::new();
     reader
         .take(max_bytes.saturating_add(1))
@@ -486,12 +643,13 @@ fn read_bounded_string(reader: impl Read, max_bytes: u64, url: &str) -> Result<S
     })
 }
 
-fn execute_https_get(
+pub(crate) fn execute_https_get_with_validator(
     agent: &Agent,
     initial_url: &str,
     accept_header: Option<&str>,
+    url_validator: &impl Fn(&str) -> Result<String, VelaError>,
 ) -> Result<ureq::http::Response<ureq::Body>, VelaError> {
-    let mut url = validate_https_url(initial_url)?;
+    let mut url = url_validator(initial_url)?;
     for hop in 0..=MAX_HTTP_REDIRECTS {
         let mut req = agent.get(&url);
         if let Some(accept) = accept_header {
@@ -510,7 +668,8 @@ fn execute_https_get(
                 .get("location")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            url = resolve_https_redirect(&url, location)?;
+            let resolved = resolve_https_redirect(&url, location)?;
+            url = url_validator(&resolved)?;
             continue;
         }
         if resp.get_uri().scheme_str() != Some("https") {
@@ -528,6 +687,14 @@ fn execute_https_get(
     })
 }
 
+pub(crate) fn execute_https_get(
+    agent: &Agent,
+    initial_url: &str,
+    accept_header: Option<&str>,
+) -> Result<ureq::http::Response<ureq::Body>, VelaError> {
+    execute_https_get_with_validator(agent, initial_url, accept_header, &validate_https_url)
+}
+
 fn fetch_text_github(agent: &Agent, url: &str) -> Result<String, VelaError> {
     let mut resp = execute_https_get(agent, url, Some("application/vnd.github+json"))?;
     read_bounded_string(resp.body_mut().as_reader(), MAX_GITHUB_JSON_BYTES, url)
@@ -536,9 +703,9 @@ fn fetch_text_github(agent: &Agent, url: &str) -> Result<String, VelaError> {
 /// Queries the official GitHub Releases API to resolve the latest Windows x64 asset + checksum.
 pub fn resolve_release_live(spec: &AddonSpec) -> Result<ResolvedReleaseAsset, VelaError> {
     let agent = build_http_agent();
-    let json = fetch_text_github(&agent, &spec.release_api_url)?;
     match spec.kind {
         AddonKind::Ffmpeg => {
+            let json = fetch_text_github(&agent, &spec.release_api_url)?;
             let (mut asset, checksums_url) = resolve_ffmpeg_asset_from_release_json(&json, None)?;
             if asset.sha256_hex.is_none() {
                 if let Some(url) = checksums_url {
@@ -554,7 +721,24 @@ pub fn resolve_release_live(spec: &AddonSpec) -> Result<ResolvedReleaseAsset, Ve
             }
             Ok(asset)
         }
-        AddonKind::RifeNcnnVulkan => resolve_rife_asset_from_release_json(&json),
+        AddonKind::RifeNcnnVulkan => {
+            let json = fetch_text_github(&agent, &spec.release_api_url)?;
+            resolve_rife_asset_from_release_json(&json)
+        }
+        AddonKind::RealEsrgan => {
+            let mut resp = execute_https_get_with_validator(
+                &agent,
+                &spec.release_api_url,
+                Some("application/vnd.github+json"),
+                &validate_github_release_asset_url,
+            )?;
+            let json = read_bounded_string(
+                resp.body_mut().as_reader(),
+                MAX_GITHUB_JSON_BYTES,
+                &spec.release_api_url,
+            )?;
+            resolve_realesrgan_asset_from_release_json(&json)
+        }
     }
 }
 
@@ -774,16 +958,18 @@ pub fn check_github_updates_live(
     parse_latest_release_update_json(&json, current_version)
 }
 
-/// Streams an `https://` URL to `<dest_path>.part`, verifies size bounds, and atomically commits.
-pub fn download_url_to_file_with_progress(
+/// Streams an `https://` URL with custom host validator and size limit to `<dest_path>.part`.
+pub fn download_url_to_file_bounded_with_progress(
     url: &str,
     dest_path: &Path,
     expected_size: u64,
+    max_bytes: u64,
+    url_validator: &impl Fn(&str) -> Result<String, VelaError>,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(f32),
 ) -> Result<u64, VelaError> {
     let agent = build_http_agent();
-    let mut resp = execute_https_get(&agent, url, None)?;
+    let mut resp = execute_https_get_with_validator(&agent, url, None, url_validator)?;
     let content_length = resp
         .headers()
         .get("content-length")
@@ -802,11 +988,11 @@ pub fn download_url_to_file_with_progress(
     } else {
         content_length
     };
-    if required_size > MAX_ADDON_DOWNLOAD_BYTES {
+    if required_size > max_bytes {
         return Err(VelaError::PackageFileTooLarge {
             path: dest_path.to_path_buf(),
             actual_bytes: required_size,
-            limit_bytes: MAX_ADDON_DOWNLOAD_BYTES,
+            limit_bytes: max_bytes,
         });
     }
     if let Some(parent) = dest_path.parent() {
@@ -822,19 +1008,44 @@ pub fn download_url_to_file_with_progress(
         resp.body_mut().as_reader(),
         &part_path,
         required_size,
+        max_bytes,
         cancel,
-        &mut on_progress,
+        &mut |bytes, total| {
+            if total > 0 {
+                on_progress(((bytes as f32 / total as f32) * 100.0).clamp(0.0, 100.0));
+            }
+        },
     )?;
     commit_downloaded_part(&part_path, dest_path, written, required_size)?;
     Ok(written)
 }
 
-fn stream_body_to_part(
+/// Streams an `https://` URL to `<dest_path>.part`, verifies size bounds, and atomically commits.
+pub fn download_url_to_file_with_progress(
+    url: &str,
+    dest_path: &Path,
+    expected_size: u64,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(f32),
+) -> Result<u64, VelaError> {
+    download_url_to_file_bounded_with_progress(
+        url,
+        dest_path,
+        expected_size,
+        MAX_ADDON_DOWNLOAD_BYTES,
+        &validate_https_url,
+        cancel,
+        on_progress,
+    )
+}
+
+pub(crate) fn stream_body_to_part(
     mut reader: impl Read,
     part_path: &Path,
     required_size: u64,
+    max_bytes: u64,
     cancel: &AtomicBool,
-    on_progress: &mut impl FnMut(f32),
+    on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<u64, VelaError> {
     let mut file = File::create(part_path).map_err(|source| VelaError::Io {
         path: part_path.to_path_buf(),
@@ -865,13 +1076,13 @@ fn stream_body_to_part(
         }
         written = written.saturating_add(n as u64);
         let exceeds_expected = required_size > 0 && written > required_size;
-        if written > MAX_ADDON_DOWNLOAD_BYTES || exceeds_expected {
+        if written > max_bytes || exceeds_expected {
             drop(file);
             let _ = fs::remove_file(part_path);
             let limit_bytes = if exceeds_expected {
                 required_size
             } else {
-                MAX_ADDON_DOWNLOAD_BYTES
+                max_bytes
             };
             return Err(VelaError::PackageFileTooLarge {
                 path: part_path.to_path_buf(),
@@ -887,9 +1098,7 @@ fn stream_body_to_part(
                 source,
             });
         }
-        if required_size > 0 {
-            on_progress(((written as f32 / required_size as f32) * 100.0).clamp(0.0, 100.0));
-        }
+        on_progress(written, required_size);
     }
     if let Err(source) = file.sync_all() {
         drop(file);
@@ -902,7 +1111,7 @@ fn stream_body_to_part(
     Ok(written)
 }
 
-fn commit_downloaded_part(
+pub(crate) fn commit_downloaded_part(
     part_path: &Path,
     dest_path: &Path,
     written: u64,
@@ -1235,7 +1444,7 @@ pub fn parse_ffprobe_video_meta(stdout: &str) -> (Option<u32>, Option<u32>, Opti
         width = None;
         height = None;
     }
-    (width, height, r_fps.or(avg_fps))
+    (width, height, avg_fps.or(r_fps))
 }
 
 /// Returns the local installed path inside `addons_dir` if present.
@@ -1252,6 +1461,73 @@ pub fn local_addon_path(addons_dir: &Path, spec: &AddonSpec) -> Option<PathBuf> 
     flat.is_file().then_some(flat)
 }
 
+/// Validates that `base_dir/models` contains at least one non-empty `.param`/`.bin` model pair.
+pub fn validate_realesrgan_models_dir(base_dir: &Path) -> Result<Vec<String>, VelaError> {
+    let models_dir = base_dir.join("models");
+    let entries = fs::read_dir(&models_dir).map_err(|_| VelaError::InvalidPackageManifest {
+        reason: format!(
+            "missing Real-ESRGAN models directory: {}",
+            models_dir.display()
+        ),
+    })?;
+    let mut params = std::collections::HashSet::new();
+    let mut bins = std::collections::HashSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if let (Some(stem), Some(ext)) = (stem, ext) {
+            if ext == "param" {
+                params.insert(stem);
+            } else if ext == "bin" {
+                bins.insert(stem);
+            }
+        }
+    }
+    let mut available: Vec<String> = params.intersection(&bins).cloned().collect();
+    available.sort();
+    if available.is_empty() {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!(
+                "Real-ESRGAN models directory has no valid .param/.bin pair: {}",
+                models_dir.display()
+            ),
+        });
+    }
+    Ok(available)
+}
+
+/// Resolves `realesrgan-ncnn-vulkan` from `addons_dir` (or `PATH` outside portable mode) when
+/// accompanied by a valid `models/` folder.
+pub fn resolve_realesrgan_exe_for_mode(addons_dir: &Path, portable: bool) -> Option<PathBuf> {
+    let spec = default_runtime_specs()
+        .into_iter()
+        .find(|s| s.kind == AddonKind::RealEsrgan)?;
+    if let Some(local) = local_addon_path(addons_dir, &spec) {
+        if let Some(parent) = local.parent() {
+            if validate_realesrgan_models_dir(parent).is_ok() {
+                return Some(local);
+            }
+        }
+    }
+    let found = find_system_binary_with_mode(&spec.system_exe_name, portable)?;
+    let parent = found.parent()?;
+    validate_realesrgan_models_dir(parent).ok()?;
+    Some(found)
+}
+
 /// Detects addon status, skipping host `PATH` / install-dir scans when `portable` is `true`.
 pub fn detect_addon_status_for_mode(
     addons_dir: &Path,
@@ -1259,6 +1535,19 @@ pub fn detect_addon_status_for_mode(
     portable: bool,
 ) -> AddonStatus {
     if let Some(local) = local_addon_path(addons_dir, spec) {
+        if spec.kind == AddonKind::RealEsrgan {
+            let fallback = addons_dir.join(&spec.id);
+            let base = local.parent().unwrap_or(&fallback);
+            return match validate_realesrgan_models_dir(base) {
+                Ok(models) => AddonStatus::InstalledLocal {
+                    path: local,
+                    detail: format!("tools/, {} models", models.len()),
+                },
+                Err(err) => AddonStatus::Error {
+                    reason: err.to_string(),
+                },
+            };
+        }
         let detail = if spec.kind == AddonKind::RifeNcnnVulkan {
             let base = addons_dir.join(&spec.id);
             match find_bundled_rife_model_dir(&base) {
@@ -1274,6 +1563,16 @@ pub fn detect_addon_status_for_mode(
         };
     }
     if let Some(found) = find_system_binary_with_mode(&spec.system_exe_name, portable) {
+        if spec.kind == AddonKind::RealEsrgan {
+            let valid_models = found
+                .parent()
+                .is_some_and(|p| validate_realesrgan_models_dir(p).is_ok());
+            if !valid_models {
+                return AddonStatus::Error {
+                    reason: "missing valid models/ directory next to executable".to_string(),
+                };
+            }
+        }
         return AddonStatus::InstalledSystem { path: found };
     }
     AddonStatus::Missing
@@ -1469,6 +1768,37 @@ fn extract_one_zip_entry<R: Read>(
     Ok(Some((out_path, written)))
 }
 
+fn archive_has_common_root_dir<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> bool {
+    let mut common_root: Option<String> = None;
+    for idx in 0..archive.len() {
+        let Ok(entry) = archive.by_index_raw(idx) else {
+            return false;
+        };
+        let raw = entry.name().unwrap_or_default();
+        let clean = raw.trim_end_matches(['/', '\\']).replace('\\', "/");
+        if clean.is_empty() {
+            continue;
+        }
+        let Some((first, _)) = clean.split_once('/') else {
+            if !entry.is_dir() {
+                return false;
+            }
+            match &common_root {
+                Some(existing) if !existing.eq_ignore_ascii_case(&clean) => return false,
+                Some(_) => {}
+                None => common_root = Some(clean),
+            }
+            continue;
+        };
+        match &common_root {
+            Some(existing) if !existing.eq_ignore_ascii_case(first) => return false,
+            Some(_) => {}
+            None => common_root = Some(first.to_string()),
+        }
+    }
+    common_root.is_some()
+}
+
 fn extract_archive_safely_strip_root<R: Read + Seek>(
     reader: R,
     dest_dir: &Path,
@@ -1499,6 +1829,7 @@ fn extract_archive_safely_strip_root<R: Read + Seek>(
             ),
         });
     }
+    let effective_strip = strip_root && archive_has_common_root_dir(&mut archive);
     for idx in 0..archive.len() {
         let mut entry = archive
             .by_index(idx)
@@ -1510,7 +1841,7 @@ fn extract_archive_safely_strip_root<R: Read + Seek>(
             &mut entry,
             idx,
             &root,
-            strip_root,
+            effective_strip,
             remaining,
             &mut seen_paths,
         ) {
@@ -1956,8 +2287,9 @@ mod tests {
             Cursor::new(vec![b'a'; 200]),
             &part,
             100,
+            MAX_ADDON_DOWNLOAD_BYTES,
             &cancel,
-            &mut |_| {},
+            &mut |_, _| {},
         );
         assert!(matches!(
             res_over,
@@ -1969,8 +2301,9 @@ mod tests {
             Cursor::new(vec![b'b'; 50]),
             &part,
             100,
+            MAX_ADDON_DOWNLOAD_BYTES,
             &cancel,
-            &mut |_| {},
+            &mut |_, _| {},
         )
         .unwrap();
         assert!(commit_downloaded_part(&part, &dest, written, 100).is_err());
@@ -2082,6 +2415,111 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upscale_realesrgan_spec_release_allowlist_size_and_models_validation() {
+        let specs = default_runtime_specs();
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[2].kind, AddonKind::RealEsrgan);
+        assert_eq!(specs[2].id, "realesrgan");
+        assert!(specs[2].release_api_url.contains("/releases?per_page="));
+
+        // Single release object without Windows zip (like v0.3.0 /releases/latest) reports details.
+        let latest_empty = r#"{"tag_name": "v0.3.0", "assets": []}"#;
+        let err = resolve_realesrgan_asset_from_release_json(latest_empty)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("v0.3.0") && err.contains("0 assets"),
+            "unexpected error: {err}"
+        );
+
+        // Releases array skips v0.3.0 (0 assets), draft, and prerelease, picking stable v0.2.5.0.
+        let array_json = r#"[
+            {"tag_name": "v0.3.0", "draft": false, "prerelease": false, "assets": []},
+            {"tag_name": "v0.2.6.0-rc1", "draft": false, "prerelease": true, "assets": [{
+                "name": "realesrgan-ncnn-vulkan-rc-windows.zip",
+                "browser_download_url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.6.0-rc1/realesrgan-ncnn-vulkan-rc-windows.zip",
+                "size": 45000000
+            }]},
+            {"tag_name": "v0.2.5.1-draft", "draft": true, "prerelease": false, "assets": [{
+                "name": "realesrgan-ncnn-vulkan-draft-windows.zip",
+                "browser_download_url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.1-draft/realesrgan-ncnn-vulkan-draft-windows.zip",
+                "size": 45000000
+            }]},
+            {"tag_name": "v0.2.5.0", "draft": false, "prerelease": false, "assets": [
+                {"name": "realesrgan-ncnn-vulkan-20220424-ubuntu.zip", "browser_download_url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-ubuntu.zip", "size": 46931474},
+                {"name": "RealESRGAN-ncnn-vulkan-20220424-Windows.zip", "browser_download_url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip", "size": 45474481}
+            ]}
+        ]"#;
+        let from_array = resolve_realesrgan_asset_from_release_json(array_json).unwrap();
+        assert_eq!(from_array.tag_name, "v0.2.5.0");
+        assert_eq!(from_array.size_bytes, 45_474_481);
+        assert_eq!(from_array.checksum_source, ChecksumSource::None);
+        assert!(from_array
+            .download_url
+            .ends_with("/realesrgan-ncnn-vulkan-20220424-windows.zip"));
+
+        let ok_json = r#"{
+            "tag_name": "v0.2.5.0",
+            "assets": [{
+                "name": "realesrgan-ncnn-vulkan-20220424-windows.zip",
+                "browser_download_url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip",
+                "size": 45474481,
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }]
+        }"#;
+        let resolved = resolve_realesrgan_asset_from_release_json(ok_json).unwrap();
+        assert_eq!(resolved.size_bytes, 45_474_481);
+        assert_eq!(resolved.checksum_source, ChecksumSource::AssetDigest);
+
+        // Reject > 128 MiB asset.
+        let too_big = ok_json.replace("45474481", &(MAX_REALESRGAN_DOWNLOAD_BYTES + 1).to_string());
+        assert!(resolve_realesrgan_asset_from_release_json(&too_big).is_err());
+
+        // Reject non-allowlisted host and http:// downgrade.
+        let evil_host = ok_json.replace("https://github.com/", "https://evil.example/");
+        assert!(resolve_realesrgan_asset_from_release_json(&evil_host).is_err());
+        let raw_host = ok_json.replace("https://github.com/", "https://raw.githubusercontent.com/");
+        assert!(resolve_realesrgan_asset_from_release_json(&raw_host).is_err());
+        let downgrade = ok_json.replace("https://github.com/", "http://github.com/");
+        assert!(resolve_realesrgan_asset_from_release_json(&downgrade).is_err());
+        assert!(resolve_https_redirect("https://github.com/a", "http://github.com/b").is_err());
+
+        // Empty array reports descriptive error.
+        assert!(resolve_realesrgan_asset_from_release_json("[]")
+            .unwrap_err()
+            .to_string()
+            .contains("no non-draft releases returned"));
+
+        // Flat Real-ESRGAN zip (no top-level wrapper folder) preserves models/ folder.
+        let dir = temp_dir("realesrgan_flat");
+        let mut zbuf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut zbuf);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("realesrgan-ncnn-vulkan.exe", opts).unwrap();
+            zw.write_all(b"exe").unwrap();
+            zw.start_file("models/realesr-animevideov3-x2.param", opts)
+                .unwrap();
+            zw.write_all(b"param").unwrap();
+            zw.start_file("models/realesr-animevideov3-x2.bin", opts)
+                .unwrap();
+            zw.write_all(b"bin").unwrap();
+            zw.finish().unwrap();
+        }
+        let dest = dir.join("flat");
+        extract_zip_safely_strip_root(&zbuf.into_inner(), &dest, true).unwrap();
+        assert!(dest.join("realesrgan-ncnn-vulkan.exe").is_file());
+        let models = validate_realesrgan_models_dir(&dest).unwrap();
+        assert_eq!(models, vec!["realesr-animevideov3-x2".to_string()]);
+
+        // Missing or empty models/ fails validation.
+        let empty = dir.join("no_models");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(validate_realesrgan_models_dir(&empty).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

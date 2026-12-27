@@ -5,6 +5,7 @@ use vela_core::boost::OptimizePreset;
 use vela_core::config::FitMode;
 use vela_core::library::LibraryEntry;
 use vela_core::package::PackageKind;
+use vela_core::upscale::{UpscaleModel, UpscaleProgress, UpscaleTarget};
 
 use crate::pages::library::draw_preview_box;
 use crate::pages::settings::fit_mode_label;
@@ -135,12 +136,16 @@ fn show_sliders_and_fit(
     changed |= sc;
     live_changed |= sc || ss;
     force_ipc |= ss;
-    if let Some((decoded, cap)) = speed_overdecode_warning(
-        entry.kind,
-        entry.default_fps,
-        state.inspector.speed,
+    let effective_cap = vela_core::config::resolve_configured_fps_cap(
+        state.config.performance.unlimited_fps,
         state.config.performance.max_fps,
-    ) {
+        state.config.performance.match_video_fps,
+        (entry.kind == vela_core::package::PackageKind::Video && entry.default_fps > 0)
+            .then_some(f64::from(entry.default_fps)),
+    );
+    if let Some((decoded, cap)) = effective_cap.and_then(|cap| {
+        speed_overdecode_warning(entry.kind, entry.default_fps, state.inspector.speed, cap)
+    }) {
         ui.colored_label(
             palette.warning,
             egui::RichText::new(state.catalog.t_args(
@@ -296,6 +301,151 @@ fn show_optimize_section(
     });
 }
 
+fn show_upscale_progress(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
+    let (label, fraction) = match state.upscale_stage {
+        Some(UpscaleProgress::Upscaling {
+            done_frames,
+            total_frames,
+        }) => {
+            let frac = if total_frames > 0 {
+                (done_frames as f32 / total_frames as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let text = state.catalog.t_args(
+                "upscale.stage_upscaling",
+                &[
+                    ("done", &done_frames.to_string()),
+                    ("total", &total_frames.to_string()),
+                ],
+            );
+            (text, frac)
+        }
+        Some(UpscaleProgress::Encoding) => {
+            (state.catalog.t("upscale.stage_encoding").to_string(), 0.95)
+        }
+        _ => (
+            state.catalog.t("upscale.stage_extracting").to_string(),
+            0.05,
+        ),
+    };
+    let eta_suffix = state
+        .upscale_eta
+        .snapshot_at(std::time::Instant::now())
+        .map(|eta| crate::pages::addons::format_eta_suffix(&state.catalog, eta));
+    ui.horizontal_wrapped(|ui| {
+        let full = match eta_suffix {
+            Some(ref s) => format!("{label} · {s}"),
+            None => label,
+        };
+        ui.colored_label(palette.text_secondary, egui::RichText::new(full).size(11.0));
+    });
+    ui.add_space(4.0);
+    ui.add(egui::ProgressBar::new(fraction).desired_width(ui.available_width()));
+    ui.add_space(6.0);
+    if ui.button(state.catalog.t("upscale.cancel")).clicked() {
+        state.cancel_video_upscale();
+    }
+}
+
+fn show_upscale_selectors(ui: &mut egui::Ui, state: &mut UiState, palette: Palette, busy: bool) {
+    ui.colored_label(palette.text_muted, state.catalog.t("upscale.resolution"));
+    ui.add_enabled_ui(!busy, |ui| {
+        egui::ComboBox::from_id_salt("vela_inspector_upscale_target")
+            .width(ui.available_width())
+            .selected_text(state.catalog.t(state.upscale_target.i18n_key()))
+            .show_ui(ui, |ui| {
+                for target in UpscaleTarget::ALL {
+                    let label = state.catalog.t(target.i18n_key());
+                    ui.selectable_value(&mut state.upscale_target, target, label);
+                }
+            });
+    });
+    ui.add_space(4.0);
+    ui.colored_label(palette.text_muted, state.catalog.t("upscale.style"));
+    ui.add_enabled_ui(!busy, |ui| {
+        egui::ComboBox::from_id_salt("vela_inspector_upscale_model")
+            .width(ui.available_width())
+            .selected_text(state.catalog.t(state.upscale_model.i18n_key()))
+            .show_ui(ui, |ui| {
+                for model in UpscaleModel::ALL {
+                    let label = state.catalog.t(model.i18n_key());
+                    ui.selectable_value(&mut state.upscale_model, model, label);
+                }
+            });
+    });
+    ui.add_space(4.0);
+    ui.add_enabled(
+        !busy,
+        egui::Checkbox::new(
+            &mut state.upscale_auto_apply,
+            state.catalog.t("upscale.auto_apply"),
+        ),
+    );
+}
+
+fn show_upscale_section(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    entry: &LibraryEntry,
+    palette: Palette,
+) {
+    if entry.kind != PackageKind::Video {
+        return;
+    }
+    let frame = egui::Frame::NONE
+        .fill(palette.sidebar_bg)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
+        .inner_margin(10.0);
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.colored_label(
+            palette.text_secondary,
+            egui::RichText::new(state.catalog.t("upscale.title")).strong(),
+        );
+        ui.add_space(4.0);
+        let busy = state.is_upscale_worker_busy();
+        show_upscale_selectors(ui, state, palette, busy);
+        ui.add_space(6.0);
+        if busy {
+            show_upscale_progress(ui, state, palette);
+            return;
+        }
+        let tools_ready = state.is_upscale_tools_ready();
+        let btn_key = if state.upscale_auto_apply {
+            "upscale.start"
+        } else {
+            "upscale.start_only"
+        };
+        if ui
+            .add_enabled(
+                tools_ready && !entry.missing,
+                egui::Button::new(state.catalog.t(btn_key)),
+            )
+            .clicked()
+        {
+            state.start_video_upscale();
+        }
+        if !tools_ready {
+            ui.add_space(4.0);
+            ui.colored_label(
+                palette.text_muted,
+                egui::RichText::new(state.catalog.t("upscale.requires_tools")).size(11.0),
+            );
+            ui.add_space(2.0);
+            if ui
+                .small_button(state.catalog.t("library.open_addons_cache"))
+                .clicked()
+            {
+                state.page = NavPage::Addons;
+                state.refresh_addon_statuses();
+                state.refresh_cache_sizes();
+            }
+        }
+    });
+}
+
 fn show_action_buttons(
     ui: &mut egui::Ui,
     state: &mut UiState,
@@ -412,5 +562,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
             show_action_buttons(ui, state, &selected_id, palette);
             ui.add_space(10.0);
             show_optimize_section(ui, state, &entry_snapshot, palette);
+            ui.add_space(10.0);
+            show_upscale_section(ui, state, &entry_snapshot, palette);
         });
 }

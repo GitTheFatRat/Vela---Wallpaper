@@ -131,7 +131,7 @@ fn truth_r8_library_crud_vela_security_cache_clear_and_addons_https() {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let res = download_url_with_progress("http://example.invalid/a.zip", 1024, &cancel, |_| {});
     assert!(res.is_err(), "plain http:// addon URL must be rejected");
-    assert_eq!(default_runtime_specs().len(), 2);
+    assert_eq!(default_runtime_specs().len(), 3);
 
     let _ = fs::remove_dir_all(&dir);
     println!("TR8_CORE_FLOWS_OK");

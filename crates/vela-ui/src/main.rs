@@ -2,11 +2,13 @@
 
 mod app;
 mod boost_runner;
+mod catalog_preview;
 mod ipc_client;
 mod pages;
 mod state;
 mod theme;
 mod thumbnails;
+mod upscale_runner;
 
 use eframe::egui::ViewportBuilder;
 use tracing_subscriber::EnvFilter;
@@ -67,13 +69,28 @@ fn main() -> eframe::Result {
         }
     };
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Vela")
             .with_inner_size(DEFAULT_WINDOW_SIZE)
             .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()
     };
+    let ui_renderer = vela_core::config::load_config(&state::default_app_paths().config_file)
+        .map(|cfg| cfg.graphics.renderer)
+        .unwrap_or_default();
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) =
+        options.wgpu_options.wgpu_setup
+    {
+        create_new.instance_descriptor.backends = match ui_renderer {
+            vela_core::config::RendererBackend::Auto => {
+                eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL
+            }
+            vela_core::config::RendererBackend::Dx12 => eframe::wgpu::Backends::DX12,
+            vela_core::config::RendererBackend::Vulkan => eframe::wgpu::Backends::VULKAN,
+            vela_core::config::RendererBackend::Gl => eframe::wgpu::Backends::GL,
+        };
+    }
 
     eframe::run_native(
         "Vela",

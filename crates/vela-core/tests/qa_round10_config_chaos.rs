@@ -128,7 +128,7 @@ fn qa_r10_bug_057_load_config_and_library_leave_extreme_values_unclamped() {
 
     let _ = fs::remove_dir_all(&dir);
     assert!(
-        cfg.performance.max_fps <= 240
+        cfg.performance.max_fps <= 300
             && cfg.display.crossfade_ms <= 5000
             && e.volume >= 0.0
             && e.speed >= 0.5

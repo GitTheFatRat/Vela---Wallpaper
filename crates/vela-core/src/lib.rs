@@ -2,6 +2,7 @@
 
 pub mod addons;
 pub mod boost;
+pub mod catalog;
 pub mod config;
 pub mod diagnostics;
 pub mod error;
@@ -13,6 +14,9 @@ pub mod package;
 pub mod paths;
 pub mod playlist;
 pub mod probe;
+pub mod progress;
+pub mod session;
+pub mod upscale;
 
 pub const APP_NAME: &str = "Vela";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -4,7 +4,9 @@ use vela_core::boost::{
     compute_boost_plan, estimate_boost_plan_disk_bytes, select_best_rife_model, BoostJobState,
     BoostOutputResolution, BoostSharpen, TargetFpsMode,
 };
+use vela_core::i18n::Catalog;
 use vela_core::package::PackageKind;
+use vela_core::progress::{format_duration_compact, format_rate_fps, EtaStatus};
 
 use crate::state::UiState;
 use crate::theme::{Palette, RADIUS_CARD};
@@ -17,6 +19,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
     ui.add_space(12.0);
 
     egui::ScrollArea::vertical()
+        .id_salt("vela_addons_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_max_width(MAX_CONTENT_WIDTH);
@@ -25,6 +28,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
             show_boost_fps_card(ui, state, palette);
             ui.add_space(12.0);
             show_cache_card(ui, state, palette);
+            ui.add_space(24.0);
         });
 }
 
@@ -107,7 +111,10 @@ fn show_runtime_addons_card(ui: &mut egui::Ui, state: &mut UiState, palette: Pal
     card_frame(palette).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.strong(state.catalog.t("addons.section_runtime"));
+            ui.colored_label(
+                palette.text_primary,
+                egui::RichText::new(state.catalog.t("addons.section_runtime")).strong(),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(state.catalog.t("addons.open_folder")).clicked() {
                     let dir = state.paths.addons_dir.clone();
@@ -308,7 +315,10 @@ fn show_addon_row(ui: &mut egui::Ui, state: &mut UiState, palette: Palette, idx:
 fn show_boost_fps_card(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
     card_frame(palette).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.strong(state.catalog.t("addons.section_boost"));
+        ui.colored_label(
+            palette.text_primary,
+            egui::RichText::new(state.catalog.t("addons.section_boost")).strong(),
+        );
         ui.add_space(10.0);
         show_boost_inputs(ui, state, palette);
         ui.add_space(10.0);
@@ -615,6 +625,27 @@ fn show_boost_plan_summary(
     }
 }
 
+/// Formats an `EtaStatus` into a localized compact suffix for Boost FPS and AI Upscale labels.
+pub fn format_eta_suffix(catalog: &Catalog, status: EtaStatus) -> String {
+    match status {
+        EtaStatus::Estimating { .. } => catalog.t("progress.estimating").to_string(),
+        EtaStatus::Estimated {
+            rate_fps, eta_secs, ..
+        } => {
+            let eta = format_duration_compact(eta_secs);
+            format!(
+                "{} · {}",
+                format_rate_fps(rate_fps),
+                catalog.t_args("progress.eta_fmt", &[("eta", &eta)])
+            )
+        }
+        EtaStatus::Indeterminate { elapsed_secs } => {
+            let elapsed = format_duration_compact(elapsed_secs);
+            catalog.t_args("progress.elapsed_fmt", &[("elapsed", &elapsed)])
+        }
+    }
+}
+
 fn show_boost_actions_and_progress(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
     let source_fps = state
         .boost_video_meta
@@ -705,11 +736,14 @@ fn show_boost_actions_and_progress(ui: &mut egui::Ui, state: &mut UiState, palet
             ui.horizontal_wrapped(|ui| {
                 let bar_w = ui.available_width().clamp(160.0, 260.0);
                 draw_flat_bar(ui, bar_w, progress, palette.accent, palette.border);
-                let suffix = if state.boost_detail.is_empty() {
+                let mut suffix = if state.boost_detail.is_empty() {
                     format!("{pct}% ({stage})")
                 } else {
                     format!("{pct}% ({stage}: {})", state.boost_detail)
                 };
+                if let Some(eta) = state.boost_eta.snapshot_at(std::time::Instant::now()) {
+                    suffix.push_str(&format!(" · {}", format_eta_suffix(&state.catalog, eta)));
+                }
                 ui.monospace(suffix);
             });
         }
@@ -747,33 +781,36 @@ fn show_boost_actions_and_progress(ui: &mut egui::Ui, state: &mut UiState, palet
 fn show_cache_card(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
     card_frame(palette).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.strong(state.catalog.t("addons.section_cache"));
+        ui.colored_label(
+            palette.text_primary,
+            egui::RichText::new(state.catalog.t("addons.section_cache")).strong(),
+        );
         ui.add_space(8.0);
 
         let used_mb = state.cache_used_bytes as f64 / (1024.0 * 1024.0);
         let max_mb = state.config.storage.boost_cache_max_mb.max(1) as f64;
         let ratio = (used_mb / max_mb).clamp(0.0, 1.0) as f32;
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.monospace(format!(
                 "{}: {:.2} / {} MB",
                 state.catalog.t("addons.cache_usage"),
                 used_mb,
                 state.config.storage.boost_cache_max_mb
             ));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(state.catalog.t("addons.open_folder")).clicked() {
-                    let dir = state.boost_cache_dir();
-                    state.open_directory(&dir);
-                }
-                if ui.button(state.catalog.t("addons.clear_cache")).clicked() {
-                    let dir = state.boost_cache_dir();
-                    state.clear_cache_dir(&dir);
-                }
-            });
+            ui.add_space(8.0);
+            if ui.button(state.catalog.t("addons.clear_cache")).clicked() {
+                let dir = state.boost_cache_dir();
+                state.clear_cache_dir(&dir);
+            }
+            if ui.button(state.catalog.t("addons.open_folder")).clicked() {
+                let dir = state.boost_cache_dir();
+                state.open_directory(&dir);
+            }
         });
-        ui.add_space(6.0);
-        draw_flat_bar(ui, 360.0, ratio, palette.accent, palette.border);
+        ui.add_space(8.0);
+        let bar_w = ui.available_width().clamp(160.0, 360.0);
+        draw_flat_bar(ui, bar_w, ratio, palette.accent, palette.border);
     });
 }
 
@@ -786,5 +823,38 @@ mod tests {
         assert!(has_sufficient_disk(None, 100));
         assert!(has_sufficient_disk(Some(500), 500));
         assert!(!has_sufficient_disk(Some(499), 500));
+    }
+
+    #[test]
+    fn format_eta_suffix_covers_en_and_vi_statuses() {
+        let en = Catalog::load_default(vela_core::config::Language::En).unwrap();
+        let vi = Catalog::load_default(vela_core::config::Language::Vi).unwrap();
+        assert_eq!(
+            format_eta_suffix(&en, EtaStatus::Estimating { elapsed_secs: 1 }),
+            "Calculating..."
+        );
+        assert_eq!(
+            format_eta_suffix(&vi, EtaStatus::Estimating { elapsed_secs: 1 }),
+            "Đang ước tính..."
+        );
+        assert_eq!(
+            format_eta_suffix(
+                &en,
+                EtaStatus::Estimated {
+                    elapsed_secs: 10,
+                    rate_fps: 6.0,
+                    eta_secs: 255
+                }
+            ),
+            "~6.0 fps · ETA 4m 15s"
+        );
+        assert_eq!(
+            format_eta_suffix(&en, EtaStatus::Indeterminate { elapsed_secs: 45 }),
+            "Elapsed 45s"
+        );
+        assert_eq!(
+            format_eta_suffix(&vi, EtaStatus::Indeterminate { elapsed_secs: 45 }),
+            "Đã chạy 45s"
+        );
     }
 }

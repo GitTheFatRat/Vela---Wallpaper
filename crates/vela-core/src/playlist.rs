@@ -700,6 +700,7 @@ mod tests {
                 width: None,
                 height: None,
                 file_size_bytes: None,
+                catalog_id: None,
                 missing,
             });
         }

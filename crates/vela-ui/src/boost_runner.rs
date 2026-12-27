@@ -365,11 +365,11 @@ fn probe_video_meta(
     if fps.is_none() {
         if let Some(probe) = ffprobe {
             let mut pcmd = Command::new(probe);
-            pcmd.args(vela_core::addons::build_ffprobe_fps_args(source));
+            pcmd.args(vela_core::addons::build_ffprobe_video_meta_args(source));
             configure_hidden(&mut pcmd, true);
             if let Ok(out) = pcmd.output() {
                 let text = String::from_utf8_lossy(&out.stdout);
-                fps = text.lines().find_map(vela_core::addons::parse_fps_rational);
+                fps = vela_core::addons::parse_ffprobe_video_meta(&text).2;
             }
         }
     }
@@ -985,5 +985,19 @@ mod tests {
             }
             _ => panic!("expected failure with stderr tail"),
         }
+    }
+
+    #[test]
+    fn ffprobe_fallback_prefers_avg_frame_rate_over_r_frame_rate() {
+        let out = "width=1920\nheight=1080\nr_frame_rate=1000/1\navg_frame_rate=60000/1001\n";
+        assert_eq!(
+            vela_core::addons::parse_ffprobe_video_meta(out),
+            (Some(1920), Some(1080), Some(60))
+        );
+        let fallback_only = "width=1920\nheight=1080\nr_frame_rate=100/1\navg_frame_rate=0/0\n";
+        assert_eq!(
+            vela_core::addons::parse_ffprobe_video_meta(fallback_only),
+            (Some(1920), Some(1080), Some(100))
+        );
     }
 }

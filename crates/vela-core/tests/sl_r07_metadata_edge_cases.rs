@@ -80,6 +80,7 @@ fn sl_r07_ffprobe_and_ffmpeg_parsers_reject_zero_neg_nan_huge_and_non_utf8() {
         width: Some(0),
         height: Some(0),
         file_size_bytes: Some(0),
+        catalog_id: None,
         missing: false,
     };
     assert_eq!(format_entry_meta_line(&empty_meta, "Video"), "Video");

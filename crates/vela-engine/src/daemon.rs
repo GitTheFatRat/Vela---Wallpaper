@@ -7,7 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vela_core::addons::{resolve_ffmpeg_exe_for_mode, resolve_ffprobe_exe_for_mode};
 use vela_core::config::{
-    load_config, Config, DisplayMode, HwAccelMode, RendererBackend, VideoBackendMode,
+    load_config, resolve_configured_fps_cap, Config, DisplayMode, HwAccelMode, RendererBackend,
+    VideoBackendMode,
 };
 use vela_core::ipc::{
     write_frame, EngineState, IpcRequest, IpcResponse, PlaybackParams, DEFAULT_PIPE_NAME,
@@ -16,6 +17,10 @@ use vela_core::library::{detect_package_kind, LibraryIndex};
 use vela_core::package::{read_and_validate_wgsl_file, PackageKind};
 use vela_core::paths::resolve_app_paths_with_config;
 use vela_core::playlist::{active_valid_pool_with_schedule, next_index, PlaylistStore};
+use vela_core::session::{
+    clear_last_wallpaper, last_wallpaper_path, load_last_wallpaper, save_last_wallpaper_atomic,
+    LastWallpaperState, LAST_WALLPAPER_SCHEMA_VERSION,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
@@ -73,7 +78,6 @@ use crate::shell::StartupManager;
 const GUARD_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 const PARK_WAIT: Duration = Duration::from_secs(1);
-const ACTIVE_POLL_SLEEP: Duration = Duration::from_millis(16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SleepMediaKind {
@@ -89,6 +93,51 @@ pub fn compute_reattach_backoff(consecutive_failures: u32) -> Duration {
     let exp = consecutive_failures.min(4);
     let ms = (500u64).saturating_mul(1u64 << exp).min(5_000);
     Duration::from_millis(ms)
+}
+
+/// Resolves persisted wallpaper for cold daemon boot; skips in safe mode or missing/unsupported files.
+pub fn resolve_boot_wallpaper(base_dir: &Path, safe_mode: bool) -> Option<LastWallpaperState> {
+    if safe_mode {
+        return None;
+    }
+    let state = load_last_wallpaper(&last_wallpaper_path(base_dir))?;
+    if !state.source_path.is_file() {
+        tracing::warn!(
+            path = %state.source_path.display(),
+            "persisted wallpaper file missing on startup; skipping boot restore"
+        );
+        return None;
+    }
+    if detect_package_kind(&state.source_path).is_none() {
+        tracing::warn!(
+            path = %state.source_path.display(),
+            "persisted wallpaper format unsupported on startup; skipping boot restore"
+        );
+        return None;
+    }
+    Some(LastWallpaperState {
+        schema_version: LAST_WALLPAPER_SCHEMA_VERSION,
+        entry_id: state.entry_id,
+        source_path: state.source_path,
+        params: state.params.sanitized(),
+    })
+}
+
+/// Computes `ControlFlow::WaitUntil` duration while `gpu.is_none()`, preventing infinite sleep
+/// whenever a boot/Explorer reattach is pending.
+pub fn compute_idle_reattach_wait(
+    has_pending: bool,
+    retry_after: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
+    if let Some(target) = retry_after {
+        return Some(
+            target
+                .saturating_duration_since(now)
+                .clamp(Duration::from_millis(50), PARK_WAIT),
+        );
+    }
+    has_pending.then_some(Duration::from_millis(50))
 }
 
 /// Returns true only when video playback should draw a new frame or apply dirty params.
@@ -112,7 +161,30 @@ pub fn compute_video_poll_wait(
         return IDLE_WAIT;
     }
     let remaining = frame_interval.saturating_sub(elapsed);
-    remaining.clamp(Duration::from_millis(2), Duration::from_millis(50))
+    remaining.clamp(Duration::from_millis(1), Duration::from_millis(50))
+}
+
+/// Advances a video frame deadline without accumulating timer-overshoot drift.
+///
+/// Resets relative to `now` when playback lags behind by more than 2 frame intervals
+/// (e.g. pause/stall/resume) to prevent burst catch-up.
+pub fn advance_frame_deadline(prev_deadline: Instant, now: Instant, delay: Duration) -> Instant {
+    let target = prev_deadline + delay;
+    if now.saturating_duration_since(target) > delay.saturating_mul(2) {
+        now + delay
+    } else {
+        target
+    }
+}
+
+/// Advances the last popped FFmpeg frame timestamp without accumulating overshoot drift.
+pub fn advance_last_frame_at(prev_at: Instant, now: Instant, interval: Duration) -> Instant {
+    let target = prev_at + interval;
+    if now.saturating_duration_since(target) > interval.saturating_mul(2) {
+        now
+    } else {
+        target
+    }
 }
 
 /// Computes daemon sleep mode; `None` means `ControlFlow::Wait` (pure park until IPC/tray wake).
@@ -133,7 +205,7 @@ pub fn compute_daemon_poll_wait(
         SleepMediaKind::AnimatedImage => {
             Some(next_interval.clamp(Duration::from_millis(16), PARK_WAIT))
         }
-        SleepMediaKind::Shader => Some(ACTIVE_POLL_SLEEP),
+        SleepMediaKind::Shader => Some(next_interval.clamp(Duration::from_millis(1), PARK_WAIT)),
         SleepMediaKind::None | SleepMediaKind::StaticImage => None,
     }
 }
@@ -849,6 +921,8 @@ struct DaemonApp {
     guard_paused: bool,
     lock_state: LockPauseState,
     guard_target_fps: Option<u32>,
+    guard_occluded_fps: Option<u32>,
+    source_video_fps: Option<f64>,
     last_guard_poll: Instant,
     last_liveness_check: Instant,
     mf_consecutive_errors: u32,
@@ -882,9 +956,17 @@ impl DaemonApp {
         crash_state: CrashGuardState,
         safe_mode: bool,
     ) -> Self {
-        let playback_params = PlaybackParams {
-            fit_mode: config.display.fit_mode,
-            ..Default::default()
+        let boot_wp = resolve_boot_wallpaper(&paths.base_dir, safe_mode);
+        let (initial_entry_id, playback_params, initial_pending_source) = match boot_wp {
+            Some(wp) => (wp.entry_id, wp.params.sanitized(), Some(wp.source_path)),
+            None => (
+                None,
+                PlaybackParams {
+                    fit_mode: config.display.fit_mode,
+                    ..Default::default()
+                },
+                None,
+            ),
         };
         let playlists =
             PlaylistStore::load(&paths.base_dir.join("playlists.json")).unwrap_or_default();
@@ -914,7 +996,7 @@ impl DaemonApp {
             media: ActiveMedia::None,
             audio_shared,
             audio_guard: None,
-            active_entry_id: None,
+            active_entry_id: initial_entry_id,
             last_source: None,
             playback_params,
             force_redraw: false,
@@ -922,12 +1004,14 @@ impl DaemonApp {
             guard_paused: false,
             lock_state: LockPauseState::default(),
             guard_target_fps: None,
+            guard_occluded_fps: None,
+            source_video_fps: None,
             last_guard_poll: Instant::now(),
             last_liveness_check: Instant::now(),
             mf_consecutive_errors: 0,
             video_retry_failures: 0,
             video_retry_after: None,
-            pending_reattach_source: None,
+            pending_reattach_source: initial_pending_source,
             reattach_failures: 0,
             reattach_retry_after: None,
             crash_state,
@@ -1026,6 +1110,10 @@ impl DaemonApp {
         self.initial_backend = renderer_backend_key(self.config.graphics.renderer).to_string();
         self.video_retry_failures = 0;
         self.video_retry_after = None;
+        self.sync_effective_max_fps_state();
+        self.last_guard_poll = Instant::now()
+            .checked_sub(GUARD_POLL_INTERVAL)
+            .unwrap_or_else(Instant::now);
         match self
             .lock_state
             .reconcile_config(self.config.performance.pause_on_lock, self.manual_paused)
@@ -1078,6 +1166,47 @@ impl DaemonApp {
         if let Ok(mut st) = self.shared.lock() {
             st.active_backend = label.to_string();
         }
+    }
+
+    fn set_active_renderer_info(&self, renderer_backend: &str, adapter_name: &str) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.renderer_backend = renderer_backend.to_string();
+            st.adapter_name = adapter_name.to_string();
+        }
+    }
+
+    fn resolve_effective_max_fps(&self) -> Option<u32> {
+        resolve_configured_fps_cap(
+            self.config.performance.unlimited_fps,
+            self.config.performance.max_fps,
+            self.config.performance.match_video_fps,
+            self.source_video_fps,
+        )
+    }
+
+    fn is_unlimited_active(&self) -> bool {
+        self.resolve_effective_max_fps().is_none() && self.guard_occluded_fps.is_none()
+    }
+
+    fn sync_effective_max_fps_state(&self) {
+        let unlimited = self.is_unlimited_active();
+        let effective = self
+            .guard_occluded_fps
+            .map(|v| v.max(1))
+            .or_else(|| self.resolve_effective_max_fps());
+        if let Ok(mut st) = self.shared.lock() {
+            st.source_video_fps = self.source_video_fps;
+            st.unlimited_fps = unlimited;
+            st.effective_max_fps = effective;
+        }
+    }
+
+    fn set_source_video_fps(&mut self, fps: Option<f64>) {
+        self.source_video_fps = fps.filter(|v| v.is_finite() && (1.0..=240.0).contains(v));
+        self.sync_effective_max_fps_state();
+        self.last_guard_poll = Instant::now()
+            .checked_sub(GUARD_POLL_INTERVAL)
+            .unwrap_or_else(Instant::now);
     }
 
     fn ensure_windows_attached(
@@ -1166,10 +1295,25 @@ impl DaemonApp {
             &self.config.graphics.gpu_preference,
         )
         .map_err(|err| err.to_string())?;
+        let adapter_name = {
+            let cands = crate::platform::windows::d3d11_mf::enumerate_dxgi_adapters();
+            vela_core::probe::select_adapter(&cands, &self.config.graphics, false, None, None)
+                .map(|sel| sel.candidate.name)
+                .or_else(|| {
+                    self.config
+                        .graphics
+                        .cached_probe
+                        .as_ref()
+                        .map(|c| c.adapter_name.clone())
+                })
+                .unwrap_or_default()
+        };
         tracing::info!(
             swapchains = targets.len(),
+            adapter = %adapter_name,
             "native D3D11 + Media Foundation host initialized (wgpu/ffmpeg skipped)"
         );
+        self.set_active_renderer_info("d3d11", &adapter_name);
         self.gpu = ActiveGpuBackend::NativeD3d11(host);
         Ok(())
     }
@@ -1197,6 +1341,7 @@ impl DaemonApp {
             surfaces = renderer.surfaces.len(),
             "lazy wgpu fallback renderer initialized"
         );
+        self.set_active_renderer_info(&renderer.resolved_backend, &renderer.adapter_name);
         self.gpu = ActiveGpuBackend::WgpuFallback(renderer);
         Ok(())
     }
@@ -1212,6 +1357,8 @@ impl DaemonApp {
         self.monitor_dims.clear();
         self.target = None;
         self.set_active_backend_label("");
+        self.set_active_renderer_info("", "");
+        self.set_source_video_fps(None);
     }
 
     fn stop_video_worker(&mut self) {
@@ -1275,6 +1422,7 @@ impl DaemonApp {
         };
         // Decode & render first frame immediately so unsupported/software-only MF falls back fast.
         let frame = host.step_video_frame().map_err(|err| err.to_string())?;
+        let fps = host.video_fps().unwrap_or(fps);
         host.set_video_last_pts(frame.pts_hns);
         host.render_all(post, fit).map_err(|err| err.to_string())?;
         tracing::info!(
@@ -1288,6 +1436,7 @@ impl DaemonApp {
             "activated native MF+D3D11 zero-copy video"
         );
         self.set_active_backend_label(BACKEND_MF_ZEROCOPY);
+        self.set_source_video_fps((fps > 0).then_some(f64::from(fps)));
         let delay = compute_hns_frame_delay(None, frame.pts_hns, speed, fps);
         self.media = ActiveMedia::VideoMf {
             source: source.to_path_buf(),
@@ -1313,6 +1462,7 @@ impl DaemonApp {
                     r.set_yuv_metadata(yuv);
                 }
                 self.set_active_backend_label(label);
+                self.set_source_video_fps((fps > 0).then_some(f64::from(fps)));
                 self.media = ActiveMedia::Video {
                     source,
                     fps,
@@ -1328,6 +1478,7 @@ impl DaemonApp {
                 tracing::error!(error = %err, "failed opening ffmpeg fallback decoder");
                 self.media = ActiveMedia::None;
                 self.set_active_backend_label("");
+                self.set_source_video_fps(None);
                 let delay = compute_video_retry_backoff(self.video_retry_failures);
                 self.video_retry_failures = self.video_retry_failures.saturating_add(1);
                 self.video_retry_after = Some(Instant::now() + delay);
@@ -1464,6 +1615,7 @@ impl DaemonApp {
         self.video_retry_after = None;
         self.last_source = Some(source);
         self.set_active_backend_label(label);
+        self.set_source_video_fps(None);
         self.sync_audio_paused_state();
         self.media = ActiveMedia::Shader {
             last_presented_at: None,
@@ -1484,6 +1636,7 @@ impl DaemonApp {
             }
         };
         let (post, fit, _) = self.current_post_params();
+        self.set_source_video_fps(None);
         if use_wgpu_renderer {
             if let Err(err) = self.ensure_wgpu_host(event_loop) {
                 tracing::error!(error = %err, "failed initializing wgpu image host");
@@ -1639,6 +1792,7 @@ impl DaemonApp {
                     } else {
                         self.activate_wallpaper(event_loop, source_path);
                     }
+                    self.persist_active_wallpaper();
                 }
                 DaemonCmd::SetPaused(p) => {
                     self.manual_paused = p;
@@ -1685,11 +1839,13 @@ impl DaemonApp {
                         0.0
                     };
                     self.force_redraw = true;
+                    self.persist_active_wallpaper();
                 }
                 DaemonCmd::UpdatePlaybackParams(params) => {
                     self.playback_params = params.sanitized();
                     self.audio_shared.set_speed(self.playback_params.speed);
                     self.force_redraw = true;
+                    self.persist_active_wallpaper();
                 }
                 DaemonCmd::NextWallpaper => {
                     let lib_path = self.paths.library_dir.join("library.json");
@@ -1704,6 +1860,7 @@ impl DaemonApp {
                         next_shuffle_seed(),
                     ) {
                         self.last_rotation_at = Instant::now();
+                        self.active_entry_id = Some(entry_id.clone());
                         if let Ok(mut s) = self.shared.lock() {
                             s.active_wallpapers = vec![entry_id];
                             s.paused = false;
@@ -1712,6 +1869,7 @@ impl DaemonApp {
                         self.clear_reattach_state();
                         self.sync_audio_paused_state();
                         self.activate_wallpaper(event_loop, path);
+                        self.persist_active_wallpaper();
                     } else {
                         tracing::warn!("NextWallpaper skipped: no playlist with valid entries");
                     }
@@ -1736,9 +1894,15 @@ impl DaemonApp {
                     }
                 },
                 DaemonCmd::RestoreDefaultWallpaper => {
+                    self.active_entry_id = None;
                     self.last_source = None;
                     self.clear_reattach_state();
                     self.detach_desktop();
+                    if let Err(err) =
+                        clear_last_wallpaper(&last_wallpaper_path(&self.paths.base_dir))
+                    {
+                        tracing::warn!(error = %err, "failed clearing last_wallpaper.json");
+                    }
                     let backup = self.paths.base_dir.join("original_wallpaper.txt");
                     if backup.is_file() {
                         let mut wp = Win32WallpaperBackend;
@@ -1754,12 +1918,13 @@ impl DaemonApp {
     }
 
     fn effective_cap_fps(&self) -> u32 {
-        let user_cap = self.config.performance.max_fps;
-        match (user_cap, self.guard_target_fps) {
-            (0, Some(guard_fps)) => guard_fps,
-            (0, None) => 0,
-            (cap, Some(guard_fps)) => cap.min(guard_fps.max(1)),
-            (cap, None) => cap,
+        if let Some(occ) = self.guard_occluded_fps {
+            return occ.max(1);
+        }
+        match (self.resolve_effective_max_fps(), self.guard_target_fps) {
+            (None, _) => 0,
+            (Some(cap), Some(guard_fps)) => cap.min(guard_fps.max(1)),
+            (Some(cap), None) => cap,
         }
     }
 
@@ -1780,21 +1945,33 @@ impl DaemonApp {
         };
         let tier = self.shared.lock().map(|s| s.tier).unwrap_or_default();
         let refresh_hz = primary_monitor_refresh_hz();
-        match evaluate_guard(&inputs, &self.config.performance, tier, refresh_hz) {
+        let mut effective_perf = self.config.performance.clone();
+        let configured_cap = self.resolve_effective_max_fps();
+        effective_perf.max_fps = configured_cap.unwrap_or(0);
+        match evaluate_guard(&inputs, &effective_perf, tier, refresh_hz) {
             GuardDecision::Paused { mode, .. } => {
                 self.guard_paused = true;
+                self.guard_occluded_fps = None;
                 self.sync_audio_paused_state();
                 if mode == EffectivePauseMode::Deep {
                     self.stop_video_worker();
                     self.release_mf_pause_sample();
                 }
             }
-            GuardDecision::Active { target_fps } | GuardDecision::Occluded { target_fps } => {
+            GuardDecision::Occluded { target_fps } => {
                 self.guard_paused = false;
-                self.sync_audio_paused_state();
+                self.guard_occluded_fps = Some(target_fps);
                 self.guard_target_fps = Some(target_fps);
+                self.sync_audio_paused_state();
+            }
+            GuardDecision::Active { target_fps } => {
+                self.guard_paused = false;
+                self.guard_occluded_fps = None;
+                self.guard_target_fps = configured_cap.map(|_| target_fps);
+                self.sync_audio_paused_state();
             }
         }
+        self.sync_effective_max_fps_state();
     }
 
     fn release_mf_pause_sample(&mut self) {
@@ -1900,7 +2077,7 @@ impl DaemonApp {
                             host.set_video_last_pts(frame.pts_hns);
                             let delay =
                                 compute_hns_frame_delay(prev_pts, frame.pts_hns, speed, *fps);
-                            *next_frame_at = now + delay;
+                            *next_frame_at = advance_frame_deadline(*next_frame_at, now, delay);
                             if do_present {
                                 if let Err(err) = host.render_all(params, fit) {
                                     mf_err = Some(err);
@@ -2080,7 +2257,7 @@ impl DaemonApp {
                             *last_presented_at = Some(now);
                         }
                         w.recycle_frame(frame);
-                        *last_frame_at = now;
+                        *last_frame_at = advance_last_frame_at(*last_frame_at, now, frame_interval);
                     } else if dirty_redraw {
                         renderer.render_all(params, fit);
                         *last_presented_at = Some(now);
@@ -2193,10 +2370,37 @@ impl DaemonApp {
             if self.last_source.as_deref() == Some(path.as_path()) {
                 return;
             }
+            self.active_entry_id = Some(entry_id.clone());
             if let Ok(mut s) = self.shared.lock() {
                 s.active_wallpapers = vec![entry_id];
             }
             self.activate_wallpaper(event_loop, path);
+            self.persist_active_wallpaper();
+        }
+    }
+
+    fn persist_active_wallpaper(&self) {
+        if !self.gpu.is_some() {
+            return;
+        }
+        let Some(ref source_path) = self.last_source else {
+            return;
+        };
+        let state = LastWallpaperState {
+            schema_version: LAST_WALLPAPER_SCHEMA_VERSION,
+            entry_id: self.active_entry_id.clone(),
+            source_path: source_path.clone(),
+            params: self.playback_params.sanitized(),
+        };
+        let path = last_wallpaper_path(&self.paths.base_dir);
+        if let Err(err) = save_last_wallpaper_atomic(&path, &state) {
+            tracing::warn!(path = %path.display(), error = %err, "failed persisting last_wallpaper.json");
+        }
+    }
+
+    fn ensure_taskbar_watcher(&mut self) {
+        if self.taskbar_watcher.is_none() {
+            self.taskbar_watcher = TaskbarCreatedWatcher::new().ok();
         }
     }
 
@@ -2217,6 +2421,11 @@ impl DaemonApp {
         let prev_entry = self.active_entry_id.clone();
         self.activate_wallpaper(event_loop, src.clone());
         if self.gpu.is_some() {
+            let active_id = self.active_entry_id.clone();
+            if let Ok(mut st) = self.shared.lock() {
+                st.active_wallpapers = active_id.into_iter().collect();
+                st.paused = self.manual_paused;
+            }
             self.clear_reattach_state();
             return;
         }
@@ -2240,7 +2449,10 @@ impl DaemonApp {
             .is_some_and(TaskbarCreatedWatcher::take_taskbar_created);
         if taskbar_created {
             #[cfg(windows)]
-            reapply_taskbar_accent();
+            {
+                crate::platform::windows::taskbar_layout::on_taskbar_created();
+                reapply_taskbar_accent();
+            }
         }
         if self.gpu.is_some() {
             let need_reattach = taskbar_created
@@ -2329,10 +2541,14 @@ impl DaemonApp {
                 scheduler.time_until_next(),
             ),
             ActiveMedia::Shader { .. } => {
-                let shader_wait = match self.effective_cap_fps() {
-                    0 => ACTIVE_POLL_SLEEP,
-                    cap => Duration::from_secs_f64(1.0 / f64::from(cap.max(1)))
-                        .clamp(Duration::from_millis(8), PARK_WAIT),
+                let shader_wait = if self.is_unlimited_active() {
+                    Duration::from_millis(1)
+                } else {
+                    match self.effective_cap_fps() {
+                        0 => Duration::from_millis(1),
+                        cap => Duration::from_secs_f64(1.0 / f64::from(cap.max(1)))
+                            .clamp(Duration::from_millis(1), PARK_WAIT),
+                    }
                 };
                 compute_daemon_poll_wait(
                     SleepMediaKind::Shader,
@@ -2352,7 +2568,12 @@ impl Drop for DaemonApp {
 }
 
 impl ApplicationHandler for DaemonApp {
-    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.ensure_taskbar_watcher();
+        if self.pending_reattach_source.is_some() && !self.gpu.is_some() {
+            self.handle_reattach_if_needed(event_loop, false);
+        }
+    }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if matches!(event, WindowEvent::CloseRequested) {
@@ -2380,10 +2601,11 @@ impl ApplicationHandler for DaemonApp {
                 }
                 None => event_loop.set_control_flow(ControlFlow::Wait),
             }
-        } else if let Some(retry_at) = self.reattach_retry_after {
-            let wait = retry_at
-                .saturating_duration_since(Instant::now())
-                .clamp(Duration::from_millis(50), PARK_WAIT);
+        } else if let Some(wait) = compute_idle_reattach_wait(
+            self.pending_reattach_source.is_some(),
+            self.reattach_retry_after,
+            Instant::now(),
+        ) {
             event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -2536,10 +2758,18 @@ pub fn run_daemon(force_portable: bool) -> Result<(), String> {
         .enumerate_monitors()
         .map(|list| list.into_iter().map(|m| m.device_name).collect())
         .unwrap_or_default();
+    let initial_cap = resolve_configured_fps_cap(
+        config.performance.unlimited_fps,
+        config.performance.max_fps,
+        config.performance.match_video_fps,
+        None,
+    );
     let mut initial_state = EngineState {
         muted: config.audio.muted,
         master_volume: config.audio.master_volume,
         active_backend: String::new(),
+        effective_max_fps: initial_cap,
+        unlimited_fps: initial_cap.is_none(),
         safe_mode,
         monitors: detected_monitors,
         ..EngineState::default()
@@ -3148,6 +3378,7 @@ mod tests {
             width: None,
             height: None,
             file_size_bytes: None,
+            catalog_id: None,
             missing: false,
         });
         let store = PlaylistStore {
@@ -3279,6 +3510,7 @@ mod tests {
                 width: None,
                 height: None,
                 file_size_bytes: None,
+                catalog_id: None,
                 missing: false,
             });
         }
@@ -3820,6 +4052,7 @@ mod tests {
                 width: None,
                 height: None,
                 file_size_bytes: None,
+                catalog_id: None,
                 missing,
             });
         }
@@ -3897,6 +4130,7 @@ mod tests {
                 width: None,
                 height: None,
                 file_size_bytes: None,
+                catalog_id: None,
                 missing,
             });
         }
@@ -4279,6 +4513,195 @@ mod tests {
         assert!(
             t20.saturating_sub(t5) <= 2,
             "thread leak detected: c5={t5} c20={t20}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_video_fps_does_not_mutate_config_toml_max_fps() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vela_match_fps_no_overwrite_{}_{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = resolve_app_paths_with_config(&dir, &dir, true);
+        let mut cfg = Config::default();
+        cfg.performance.max_fps = 60;
+        cfg.performance.match_video_fps = true;
+        vela_core::config::save_config(&paths.config_file, &cfg).unwrap();
+
+        let shared = Arc::new(Mutex::new(EngineState::default()));
+        let (_tx, rx) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut app = DaemonApp::new(
+            paths.clone(),
+            cfg,
+            Arc::clone(&shared),
+            rx,
+            shutdown,
+            CrashGuardState::default(),
+            false,
+        );
+        app.set_source_video_fps(Some(100.0));
+        assert_eq!(app.resolve_effective_max_fps(), Some(120));
+        assert_eq!(app.effective_cap_fps(), 120);
+        let st = shared.lock().unwrap().clone();
+        assert_eq!(st.source_video_fps, Some(100.0));
+        assert_eq!(st.effective_max_fps, Some(120));
+        assert!(!st.unlimited_fps);
+
+        app.set_source_video_fps(None);
+        assert_eq!(app.resolve_effective_max_fps(), Some(60));
+        let disk = load_config(&paths.config_file).unwrap();
+        assert_eq!(disk.performance.max_fps, 60);
+        assert!(disk.performance.match_video_fps);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlimited_fps_bypasses_cap_and_sleep_while_occlusion_wins_and_deadlines_do_not_drift() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("vela_unlimited_fps_{}_{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = resolve_app_paths_with_config(&dir, &dir, true);
+        let mut cfg = Config::default();
+        cfg.performance.unlimited_fps = true;
+        cfg.performance.max_fps = 60;
+        cfg.performance.occlusion_fps = 30;
+        let shared = Arc::new(Mutex::new(EngineState::default()));
+        let (_tx, rx) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut app = DaemonApp::new(
+            paths,
+            cfg,
+            Arc::clone(&shared),
+            rx,
+            shutdown,
+            CrashGuardState::default(),
+            false,
+        );
+        app.set_source_video_fps(Some(100.0));
+        app.guard_target_fps = Some(144);
+        assert!(app.is_unlimited_active());
+        assert_eq!(app.effective_cap_fps(), 0);
+        let st = shared.lock().unwrap().clone();
+        assert!(st.unlimited_fps);
+        assert_eq!(st.effective_max_fps, None);
+
+        // Occlusion cap (30 FPS) still beats Unlimited.
+        app.guard_occluded_fps = Some(30);
+        app.sync_effective_max_fps_state();
+        assert!(!app.is_unlimited_active());
+        assert_eq!(app.effective_cap_fps(), 30);
+        let st = shared.lock().unwrap().clone();
+        assert!(!st.unlimited_fps);
+        assert_eq!(st.effective_max_fps, Some(30));
+
+        // Disabling Unlimited restores match_video_fps (120 for 100fps video).
+        app.guard_occluded_fps = None;
+        app.config.performance.unlimited_fps = false;
+        app.sync_effective_max_fps_state();
+        assert_eq!(app.resolve_effective_max_fps(), Some(120));
+        assert_eq!(app.effective_cap_fps(), 120);
+
+        // Shader poll wait honors requested interval instead of hardcoded 16ms.
+        assert_eq!(
+            compute_daemon_poll_wait(
+                SleepMediaKind::Shader,
+                false,
+                Duration::ZERO,
+                Duration::from_millis(1)
+            ),
+            Some(Duration::from_millis(1))
+        );
+        // Video poll wait no longer enforces a 2ms floor on 100fps frames.
+        assert_eq!(
+            compute_video_poll_wait(false, Duration::from_millis(9), Duration::from_millis(10)),
+            Duration::from_millis(1)
+        );
+        // Deadline advancement avoids cumulative wakeup overshoot drift.
+        let t0 = Instant::now();
+        let next = advance_frame_deadline(
+            t0,
+            t0 + Duration::from_micros(750),
+            Duration::from_millis(10),
+        );
+        assert_eq!(next, t0 + Duration::from_millis(10));
+        let last = advance_last_frame_at(
+            t0,
+            t0 + Duration::from_micros(10_750),
+            Duration::from_millis(10),
+        );
+        assert_eq!(last, t0 + Duration::from_millis(10));
+        // Large stall (>2 frames) resets to now to avoid burst catch-up.
+        let stalled_now = t0 + Duration::from_millis(100);
+        assert_eq!(
+            advance_frame_deadline(t0, stalled_now, Duration::from_millis(10)),
+            stalled_now + Duration::from_millis(10)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_boot_wallpaper_and_idle_reattach_wait_behave_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela_boot_restore_{}_{}",
+            std::process::id(),
+            TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wp_file = dir.join("clip.mp4");
+        std::fs::write(&wp_file, b"mp4").unwrap();
+        let bad_ext = dir.join("notes.txt");
+        std::fs::write(&bad_ext, b"txt").unwrap();
+
+        let state = LastWallpaperState {
+            schema_version: LAST_WALLPAPER_SCHEMA_VERSION,
+            entry_id: Some("boot-1".to_string()),
+            source_path: wp_file.clone(),
+            params: PlaybackParams {
+                speed: 1.25,
+                brightness: 0.1,
+                contrast: 1.0,
+                saturation: 1.0,
+                sharpness: 0.3,
+                fit_mode: vela_core::config::FitMode::Fill,
+            },
+        };
+        save_last_wallpaper_atomic(&last_wallpaper_path(&dir), &state).unwrap();
+
+        assert_eq!(resolve_boot_wallpaper(&dir, false), Some(state));
+        assert_eq!(resolve_boot_wallpaper(&dir, true), None);
+
+        std::fs::remove_file(&wp_file).unwrap();
+        assert_eq!(resolve_boot_wallpaper(&dir, false), None);
+
+        let bad_state = LastWallpaperState {
+            source_path: bad_ext,
+            ..LastWallpaperState::default()
+        };
+        save_last_wallpaper_atomic(&last_wallpaper_path(&dir), &bad_state).unwrap();
+        assert_eq!(resolve_boot_wallpaper(&dir, false), None);
+
+        let now = Instant::now();
+        assert_eq!(compute_idle_reattach_wait(false, None, now), None);
+        assert_eq!(
+            compute_idle_reattach_wait(true, None, now),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            compute_idle_reattach_wait(true, Some(now + Duration::from_millis(750)), now),
+            Some(Duration::from_millis(750))
+        );
+        assert_eq!(
+            compute_idle_reattach_wait(true, Some(now), now),
+            Some(Duration::from_millis(50))
         );
 
         let _ = std::fs::remove_dir_all(&dir);

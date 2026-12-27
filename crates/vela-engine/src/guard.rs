@@ -69,11 +69,12 @@ fn is_blacklisted(foreground: Option<&str>, blacklist: &[String]) -> bool {
 
 fn active_target_fps(perf: &PerformanceConfig, tier: HardwareTier, monitor_refresh_hz: u32) -> u32 {
     let hz = monitor_refresh_hz.max(1);
-    let configured = if perf.max_fps == 0 {
-        hz
-    } else {
-        perf.max_fps.min(hz)
-    };
+    let configured =
+        if vela_core::config::is_unlimited_fps_requested(perf.unlimited_fps, perf.max_fps) {
+            hz
+        } else {
+            perf.max_fps.min(hz)
+        };
     match tier {
         HardwareTier::Low => configured.clamp(1, 60),
         HardwareTier::Medium | HardwareTier::High => configured.max(1),
@@ -178,7 +179,10 @@ pub fn evaluate_guard(
     }
 
     let active_fps = active_target_fps(perf, tier, monitor_refresh_hz);
-    if perf.adaptive_fps && inputs.occluded {
+    if (perf.adaptive_fps
+        || vela_core::config::is_unlimited_fps_requested(perf.unlimited_fps, perf.max_fps))
+        && inputs.occluded
+    {
         return GuardDecision::Occluded {
             target_fps: perf.occlusion_fps.max(1).min(active_fps),
         };
@@ -287,6 +291,8 @@ mod tests {
             GuardDecision::Occluded { target_fps: 30 }
         );
 
+        // When capped (not Unlimited) and adaptive_fps is disabled, occlusion does not throttle.
+        perf.max_fps = 144;
         perf.adaptive_fps = false;
         assert_eq!(
             evaluate_guard(
@@ -300,6 +306,7 @@ mod tests {
             ),
             GuardDecision::Active { target_fps: 144 }
         );
+        perf.max_fps = 0;
 
         // Low tier caps unlocked refresh Hz to 60 fps.
         assert_eq!(
@@ -549,6 +556,101 @@ mod tests {
                     !(manual_paused || guard_paused || lock.paused_by_lock)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn occlusion_fps_30_wins_over_effective_max_fps_120() {
+        let mut perf = PerformanceConfig {
+            adaptive_fps: true,
+            match_video_fps: true,
+            max_fps: 60,
+            occlusion_fps: 30,
+            ..Default::default()
+        };
+        perf.max_fps = vela_core::config::compute_effective_max_fps(
+            perf.max_fps,
+            perf.match_video_fps,
+            Some(100.0),
+        );
+        assert_eq!(perf.max_fps, 120);
+
+        assert_eq!(
+            evaluate_guard(&GuardInputs::default(), &perf, HardwareTier::High, 144),
+            GuardDecision::Active { target_fps: 120 }
+        );
+        assert_eq!(
+            evaluate_guard(
+                &GuardInputs {
+                    occluded: true,
+                    ..Default::default()
+                },
+                &perf,
+                HardwareTier::High,
+                144,
+            ),
+            GuardDecision::Occluded { target_fps: 30 }
+        );
+        assert!(matches!(
+            evaluate_guard(
+                &GuardInputs {
+                    fullscreen_active: true,
+                    ..Default::default()
+                },
+                &perf,
+                HardwareTier::High,
+                144,
+            ),
+            GuardDecision::Paused {
+                reason: PauseReason::Fullscreen,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn occlusion_fps_30_wins_over_unlimited_fps() {
+        for (unlimited_fps, max_fps, adaptive_fps) in [
+            (true, 60, true),
+            (true, 60, false),
+            (false, 0, false),
+            (false, 0, true),
+        ] {
+            let perf = PerformanceConfig {
+                adaptive_fps,
+                unlimited_fps,
+                max_fps,
+                occlusion_fps: 30,
+                ..Default::default()
+            };
+            assert_eq!(
+                evaluate_guard(
+                    &GuardInputs {
+                        occluded: true,
+                        ..Default::default()
+                    },
+                    &perf,
+                    HardwareTier::High,
+                    144,
+                ),
+                GuardDecision::Occluded { target_fps: 30 },
+                "unlimited_fps={unlimited_fps} max_fps={max_fps} adaptive_fps={adaptive_fps}"
+            );
+            assert!(matches!(
+                evaluate_guard(
+                    &GuardInputs {
+                        fullscreen_active: true,
+                        ..Default::default()
+                    },
+                    &perf,
+                    HardwareTier::High,
+                    144,
+                ),
+                GuardDecision::Paused {
+                    reason: PauseReason::Fullscreen,
+                    ..
+                }
+            ));
         }
     }
 }

@@ -10,13 +10,22 @@ use eframe::egui;
 
 use vela_core::addons::{
     check_github_updates_live, default_runtime_specs, detect_addon_status_for_mode,
-    download_url_to_file_with_progress, extract_zip_file_safely_strip_root, local_addon_path,
-    remove_addon, resolve_release_live, sha256_file_hex, validate_github_repo_slug, AddonKind,
-    AddonProgress, AddonSpec, AddonStatus, ChecksumSource, ResolvedReleaseAsset, UpdateCheckResult,
+    download_url_to_file_bounded_with_progress, download_url_to_file_with_progress,
+    extract_zip_file_safely_strip_root, local_addon_path, remove_addon,
+    resolve_ffmpeg_exe_for_mode, resolve_ffprobe_exe_for_mode, resolve_realesrgan_exe_for_mode,
+    resolve_release_live, sha256_file_hex, validate_github_release_asset_url,
+    validate_github_repo_slug, validate_realesrgan_models_dir, AddonKind, AddonProgress, AddonSpec,
+    AddonStatus, ChecksumSource, ResolvedReleaseAsset, UpdateCheckResult,
+    MAX_REALESRGAN_DOWNLOAD_BYTES,
 };
 use vela_core::boost::{
     build_optimize_output_path, build_optimize_video_args, BoostFactor, BoostJob, BoostJobState,
     BoostOutputResolution, BoostSharpen, OptimizePreset, TargetFpsMode,
+};
+use vela_core::catalog::{
+    cleanup_catalog_part_files, download_and_verify_catalog_video_with_progress,
+    download_catalog_preview_with_validator, fetch_catalog_manifest_live, load_catalog_cache,
+    parse_resolution, validate_catalog_repo, CatalogItem, CatalogManifest, CatalogPaths,
 };
 use vela_core::config::{
     load_config, save_config, Config, DisplayMode, FitMode, Language, PauseMode, RendererBackend,
@@ -27,10 +36,14 @@ use vela_core::diagnostics::{
 };
 use vela_core::i18n::Catalog;
 use vela_core::ipc::{IpcRequest, IpcResponse, PlaybackParams};
-use vela_core::library::{export_package_dir, LibraryEntry, LibraryIndex};
+use vela_core::library::{export_package_dir, CatalogMediaImport, LibraryEntry, LibraryIndex};
 use vela_core::package::PackageKind;
 use vela_core::paths::{resolve_app_paths_with_config, AppPaths};
 use vela_core::playlist::PlaylistStore;
+use vela_core::progress::{parse_done_total_prefix, ProgressEtaTracker};
+use vela_core::upscale::{
+    cleanup_stale_upscale_temp_dirs, UpscaleModel, UpscaleProgress, UpscaleTarget,
+};
 
 use crate::boost_runner::{
     spawn_boost_meta_probe, spawn_boost_worker, BoostEvent, BoostRunRequest, BoostSourceMeta,
@@ -39,6 +52,9 @@ use crate::ipc_client::{IpcClient, ENGINE_EXE_MISSING_SENTINEL, ENGINE_START_TIM
 use crate::theme::ThemeMode;
 use crate::thumbnails::{
     load_preview_color_image, safe_preview_stem, spawn_thumbnail_worker, ThumbnailResult,
+};
+use crate::upscale_runner::{
+    execute_upscale_pipeline, ChildAbortHandle, UpscaleEvent, UpscaleRequest, UpscaleTools,
 };
 
 pub const RELEASE_REPO_URL: Option<&str> = None;
@@ -96,10 +112,28 @@ fn load_state_file_guarded<T: Default>(
     }
 }
 
+fn validate_staged_preview_image(path: &Path) -> Result<(), vela_core::error::VelaError> {
+    let reader = image::ImageReader::open(path)
+        .map_err(|err| vela_core::error::VelaError::InvalidPackageManifest {
+            reason: format!("preview image open failed: {err}"),
+        })?
+        .with_guessed_format()
+        .map_err(|err| vela_core::error::VelaError::InvalidPackageManifest {
+            reason: format!("preview image format sniff failed: {err}"),
+        })?;
+    reader
+        .decode()
+        .map(|_| ())
+        .map_err(|err| vela_core::error::VelaError::InvalidPackageManifest {
+            reason: format!("preview image decode failed: {err}"),
+        })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NavPage {
     #[default]
     Library,
+    Catalog,
     Playlists,
     Displays,
     Performance,
@@ -109,8 +143,9 @@ pub enum NavPage {
 }
 
 impl NavPage {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Library,
+        Self::Catalog,
         Self::Playlists,
         Self::Displays,
         Self::Performance,
@@ -122,6 +157,7 @@ impl NavPage {
     pub fn i18n_key(self) -> &'static str {
         match self {
             Self::Library => "nav.library",
+            Self::Catalog => "nav.catalog",
             Self::Playlists => "nav.playlists",
             Self::Displays => "nav.displays",
             Self::Performance => "nav.performance",
@@ -130,6 +166,38 @@ impl NavPage {
             Self::Diagnostics => "nav.diagnostics",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogActionState {
+    Install,
+    Downloading {
+        downloaded: u64,
+        total: u64,
+        stage: String,
+    },
+    Apply {
+        entry_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum CatalogInstallEvent {
+    Progress {
+        id: String,
+        stage: String,
+        downloaded: u64,
+        total: u64,
+    },
+    Completed {
+        item: Box<CatalogItem>,
+        video_path: PathBuf,
+        preview_path: Option<PathBuf>,
+    },
+    Cancelled,
+    Failed {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -170,6 +238,8 @@ pub struct SettingsForm {
     pub crossfade_ms: u32,
     pub pause_mode: PauseMode,
     pub adaptive_fps: bool,
+    pub match_video_fps: bool,
+    pub unlimited_fps: bool,
     pub max_fps: u32,
     pub occlusion_fps: u32,
     pub battery_pause: bool,
@@ -194,6 +264,14 @@ pub struct SettingsForm {
     pub taskbar_tint: [u8; 3],
     pub taskbar_opacity: u8,
     pub taskbar_opaque_when_maximized: bool,
+    pub taskbar_center_icons: bool,
+    pub taskbar_hide_start_button: bool,
+    pub taskbar_hide_search: bool,
+    pub taskbar_hide_task_view: bool,
+    pub taskbar_hide_tray_icons: bool,
+    pub taskbar_hide_clock: bool,
+    pub taskbar_hide_action_center: bool,
+    pub taskbar_hide_show_desktop: bool,
 }
 
 impl SettingsForm {
@@ -204,6 +282,8 @@ impl SettingsForm {
             crossfade_ms: cfg.display.crossfade_ms,
             pause_mode: cfg.performance.pause_mode,
             adaptive_fps: cfg.performance.adaptive_fps,
+            match_video_fps: cfg.performance.match_video_fps,
+            unlimited_fps: cfg.performance.unlimited_fps,
             max_fps: cfg.performance.max_fps,
             occlusion_fps: cfg.performance.occlusion_fps,
             battery_pause: cfg.performance.battery_pause,
@@ -243,6 +323,14 @@ impl SettingsForm {
             taskbar_tint: cfg.taskbar.tint_color,
             taskbar_opacity: cfg.taskbar.opacity,
             taskbar_opaque_when_maximized: cfg.taskbar.opaque_when_maximized,
+            taskbar_center_icons: cfg.taskbar.center_icons,
+            taskbar_hide_start_button: cfg.taskbar.hide_start_button,
+            taskbar_hide_search: cfg.taskbar.hide_search,
+            taskbar_hide_task_view: cfg.taskbar.hide_task_view,
+            taskbar_hide_tray_icons: cfg.taskbar.hide_tray_icons,
+            taskbar_hide_clock: cfg.taskbar.hide_clock,
+            taskbar_hide_action_center: cfg.taskbar.hide_action_center,
+            taskbar_hide_show_desktop: cfg.taskbar.hide_show_desktop,
         }
     }
 
@@ -253,6 +341,8 @@ impl SettingsForm {
 
         cfg.performance.pause_mode = self.pause_mode;
         cfg.performance.adaptive_fps = self.adaptive_fps;
+        cfg.performance.match_video_fps = self.match_video_fps;
+        cfg.performance.unlimited_fps = self.unlimited_fps;
         cfg.performance.max_fps = self.max_fps;
         cfg.performance.occlusion_fps = self.occlusion_fps;
         cfg.performance.battery_pause = self.battery_pause;
@@ -294,6 +384,14 @@ impl SettingsForm {
         cfg.taskbar.tint_color = self.taskbar_tint;
         cfg.taskbar.opacity = self.taskbar_opacity;
         cfg.taskbar.opaque_when_maximized = self.taskbar_opaque_when_maximized;
+        cfg.taskbar.center_icons = self.taskbar_center_icons;
+        cfg.taskbar.hide_start_button = self.taskbar_hide_start_button;
+        cfg.taskbar.hide_search = self.taskbar_hide_search;
+        cfg.taskbar.hide_task_view = self.taskbar_hide_task_view;
+        cfg.taskbar.hide_tray_icons = self.taskbar_hide_tray_icons;
+        cfg.taskbar.hide_clock = self.taskbar_hide_clock;
+        cfg.taskbar.hide_action_center = self.taskbar_hide_action_center;
+        cfg.taskbar.hide_show_desktop = self.taskbar_hide_show_desktop;
 
         cfg.normalize();
     }
@@ -397,6 +495,7 @@ pub struct UiState {
     pub boost_video_meta: Option<BoostSourceMeta>,
     pub boost_free_disk_bytes: Option<u64>,
     pub boost_detail: String,
+    pub boost_eta: ProgressEtaTracker,
     #[allow(dead_code)]
     pub boost_factor: BoostFactor,
     pub boost_target_mode: TargetFpsMode,
@@ -422,6 +521,14 @@ pub struct UiState {
     pub thumb_errors: HashMap<String, String>,
     pub meta_probed_ids: HashSet<String>,
     pub engine_active_backend: Option<String>,
+    pub engine_renderer_backend: Option<String>,
+    pub engine_adapter_name: Option<String>,
+    pub engine_source_video_fps: Option<f64>,
+    pub engine_effective_max_fps: Option<u32>,
+    pub engine_unlimited_fps: bool,
+    pub ui_renderer_backend: String,
+    pub ui_adapter_name: String,
+    pub pending_engine_state_refresh: Option<Instant>,
     pub engine_safe_mode: bool,
     pub last_engine_poll: Option<Instant>,
     pub last_params_ipc_sent: Option<Instant>,
@@ -442,6 +549,43 @@ pub struct UiState {
     pub update_check_running: bool,
     pub update_check_message: Option<String>,
     pub update_check_is_error: bool,
+    pub remote_catalog_manifest: Option<CatalogManifest>,
+    pub remote_catalog_selected_id: Option<String>,
+    pub remote_catalog_repo_draft: String,
+    pub remote_catalog_search: String,
+    pub remote_catalog_fetching: bool,
+    pub remote_catalog_fetch_rx: Option<Receiver<Result<(CatalogManifest, bool), String>>>,
+    pub remote_catalog_fetch_cancel: Option<Arc<AtomicBool>>,
+    pub remote_catalog_fetch_active: Option<Arc<AtomicBool>>,
+    pub remote_catalog_preview_rx: Option<Receiver<(String, Result<PathBuf, String>)>>,
+    pub remote_catalog_preview_cancel: Option<Arc<AtomicBool>>,
+    pub remote_catalog_preview_active: Option<Arc<AtomicBool>>,
+    pub remote_catalog_preview_failed: HashSet<String>,
+    pub remote_catalog_preview_textures: HashMap<String, (PathBuf, egui::TextureHandle)>,
+    pub hover_preview: crate::catalog_preview::HoverPreviewState,
+    pub remote_catalog_install_id: Option<String>,
+    pub remote_catalog_install_rx: Option<Receiver<CatalogInstallEvent>>,
+    pub remote_catalog_install_cancel: Option<Arc<AtomicBool>>,
+    pub remote_catalog_install_active: Option<Arc<AtomicBool>>,
+    pub remote_catalog_install_downloaded: u64,
+    pub remote_catalog_install_total: u64,
+    pub remote_catalog_install_stage: String,
+    pub remote_catalog_error: Option<String>,
+    pub remote_catalog_loaded_from_cache: bool,
+    pub remote_catalog_loaded_once: bool,
+    pub upscale_target: UpscaleTarget,
+    pub upscale_model: UpscaleModel,
+    pub upscale_auto_apply: bool,
+    pub upscale_running: bool,
+    pub upscale_stage: Option<UpscaleProgress>,
+    pub upscale_done_frames: u64,
+    pub upscale_total_frames: u64,
+    pub upscale_eta: ProgressEtaTracker,
+    pub upscale_last_error: Option<String>,
+    pub upscale_rx: Option<Receiver<UpscaleEvent>>,
+    pub upscale_cancel: Option<Arc<AtomicBool>>,
+    pub upscale_active: Option<Arc<AtomicBool>>,
+    pub upscale_abort_handle: Option<ChildAbortHandle>,
 }
 
 impl Drop for UiState {
@@ -455,6 +599,22 @@ impl Drop for UiState {
         if let Some(ref cancel) = self.optimize_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(ref cancel) = self.upscale_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(ref abort) = self.upscale_abort_handle {
+            abort.abort();
+        }
+        if let Some(ref cancel) = self.remote_catalog_fetch_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(ref cancel) = self.remote_catalog_preview_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(ref cancel) = self.remote_catalog_install_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        self.hover_preview.stop_and_clear();
     }
 }
 
@@ -742,6 +902,7 @@ impl UiState {
 
         let detected_is_igpu = detect_primary_adapter_is_igpu(&config);
         let update_repo_draft = config.general.update_repo.clone().unwrap_or_default();
+        let remote_catalog_repo_draft = config.general.catalog_repo.clone().unwrap_or_default();
         let initial_theme = match config.general.theme {
             vela_core::config::UiTheme::Dark => ThemeMode::Dark,
             vela_core::config::UiTheme::Light => ThemeMode::Light,
@@ -786,6 +947,7 @@ impl UiState {
             boost_video_meta: None,
             boost_free_disk_bytes: None,
             boost_detail: String::new(),
+            boost_eta: ProgressEtaTracker::new(),
             boost_factor: BoostFactor::X2,
             boost_target_mode: TargetFpsMode::Fps60,
             boost_custom_fps_text: "60".to_string(),
@@ -810,6 +972,14 @@ impl UiState {
             thumb_errors: HashMap::new(),
             meta_probed_ids: HashSet::new(),
             engine_active_backend: None,
+            engine_renderer_backend: None,
+            engine_adapter_name: None,
+            engine_source_video_fps: None,
+            engine_effective_max_fps: None,
+            engine_unlimited_fps: false,
+            ui_renderer_backend: String::new(),
+            ui_adapter_name: String::new(),
+            pending_engine_state_refresh: None,
             engine_safe_mode: false,
             last_engine_poll: None,
             last_params_ipc_sent: None,
@@ -819,6 +989,43 @@ impl UiState {
             update_check_running: false,
             update_check_message: None,
             update_check_is_error: false,
+            remote_catalog_manifest: None,
+            remote_catalog_selected_id: None,
+            remote_catalog_repo_draft,
+            remote_catalog_search: String::new(),
+            remote_catalog_fetching: false,
+            remote_catalog_fetch_rx: None,
+            remote_catalog_fetch_cancel: None,
+            remote_catalog_fetch_active: None,
+            remote_catalog_preview_rx: None,
+            remote_catalog_preview_cancel: None,
+            remote_catalog_preview_active: None,
+            remote_catalog_preview_failed: HashSet::new(),
+            remote_catalog_preview_textures: HashMap::new(),
+            hover_preview: crate::catalog_preview::HoverPreviewState::default(),
+            remote_catalog_install_id: None,
+            remote_catalog_install_rx: None,
+            remote_catalog_install_cancel: None,
+            remote_catalog_install_active: None,
+            remote_catalog_install_downloaded: 0,
+            remote_catalog_install_total: 0,
+            remote_catalog_install_stage: String::new(),
+            remote_catalog_error: None,
+            remote_catalog_loaded_from_cache: false,
+            remote_catalog_loaded_once: false,
+            upscale_target: UpscaleTarget::Qhd2K,
+            upscale_model: UpscaleModel::Anime2D,
+            upscale_auto_apply: true,
+            upscale_running: false,
+            upscale_stage: None,
+            upscale_done_frames: 0,
+            upscale_total_frames: 0,
+            upscale_eta: ProgressEtaTracker::new(),
+            upscale_last_error: None,
+            upscale_rx: None,
+            upscale_cancel: None,
+            upscale_active: None,
+            upscale_abort_handle: None,
             optimize_preset: OptimizePreset::default(),
             optimize_rx: None,
             optimize_cancel: None,
@@ -832,6 +1039,7 @@ impl UiState {
             engine_monitors: Vec::new(),
         };
         cleanup_stale_optimize_parts(&state.paths.cache_dir.join("optimized"));
+        cleanup_stale_upscale_temp_dirs(&state.paths.base_dir);
         state.refresh_cache_sizes();
         state
     }
@@ -1301,11 +1509,17 @@ impl UiState {
             return;
         }
         match map_ipc_ack(self.ipc.send(&IpcRequest::ApplyConfig)) {
-            IpcAckOutcome::Ok => {}
+            IpcAckOutcome::Ok => {
+                self.pending_engine_state_refresh =
+                    Some(Instant::now() + Duration::from_millis(150));
+            }
             IpcAckOutcome::Rejected(reason) => self.set_status(reason, true),
             IpcAckOutcome::Offline(_) => {
                 self.daemon_connected = false;
                 self.engine_active_backend = None;
+                self.engine_source_video_fps = None;
+                self.engine_effective_max_fps = None;
+                self.engine_unlimited_fps = false;
             }
         }
     }
@@ -1327,6 +1541,30 @@ impl UiState {
         self.set_status(self.catalog.t("playlists.saved").to_string(), false);
     }
 
+    /// Persists only unsaved `graphics.renderer` / `graphics.gpu_preference` edits to `config.toml`
+    /// atomically before reloading or activating a wallpaper so dropdown and engine never lag by one beat.
+    pub fn flush_pending_graphics_config_if_dirty(&mut self) -> Result<bool, String> {
+        let dirty = self.settings.renderer != self.config.graphics.renderer
+            || self.settings.gpu_preference.trim() != self.config.graphics.gpu_preference;
+        if !dirty {
+            return Ok(false);
+        }
+        if self.config_locked {
+            return Err(self
+                .catalog
+                .t_args("error.state_file_locked", &[("file", "config.toml")]));
+        }
+        let mut candidate = self.config.clone();
+        candidate.graphics.renderer = self.settings.renderer;
+        candidate.graphics.gpu_preference = self.settings.gpu_preference.clone();
+        candidate.normalize();
+        save_config(&self.paths.config_file, &candidate).map_err(|err| err.to_string())?;
+        self.config = candidate;
+        self.settings.renderer = self.config.graphics.renderer;
+        self.settings.gpu_preference = self.config.graphics.gpu_preference.clone();
+        Ok(true)
+    }
+
     pub fn apply_selected_wallpaper(&mut self) {
         let Some(id) = self.selected_entry_id.clone() else {
             return;
@@ -1339,6 +1577,13 @@ impl UiState {
         else {
             return;
         };
+        let graphics_flushed = match self.flush_pending_graphics_config_if_dirty() {
+            Ok(flushed) => flushed,
+            Err(err) => {
+                self.set_status(err, true);
+                return;
+            }
+        };
 
         let base_dir = self.paths.base_dir.clone();
         if let Err(reason) = self
@@ -1347,6 +1592,11 @@ impl UiState {
         {
             self.daemon_connected = false;
             self.engine_active_backend = None;
+            self.engine_renderer_backend = None;
+            self.engine_adapter_name = None;
+            self.engine_source_video_fps = None;
+            self.engine_effective_max_fps = None;
+            self.engine_unlimited_fps = false;
             let msg = if reason == ENGINE_EXE_MISSING_SENTINEL {
                 self.catalog.t("common.engine_exe_missing").to_string()
             } else {
@@ -1358,6 +1608,15 @@ impl UiState {
             return;
         }
         self.engine_error = None;
+        if graphics_flushed {
+            if let IpcAckOutcome::Rejected(reason) =
+                map_ipc_ack(self.ipc.send(&IpcRequest::ApplyConfig))
+            {
+                self.daemon_connected = true;
+                self.set_status(reason, true);
+                return;
+            }
+        }
 
         let params = self.current_playback_params();
         match map_ipc_ack(self.ipc.send(&IpcRequest::SetActiveWallpaper {
@@ -1369,6 +1628,8 @@ impl UiState {
                 self.daemon_connected = true;
                 self.active_entry_id = Some(id);
                 self.last_params_ipc_sent = Some(Instant::now());
+                self.pending_engine_state_refresh =
+                    Some(Instant::now() + Duration::from_millis(350));
                 self.set_status(self.catalog.t("library.applied_online").to_string(), false);
             }
             IpcAckOutcome::Rejected(reason) => {
@@ -1462,6 +1723,13 @@ impl UiState {
                 };
                 self.engine_active_backend =
                     (!engine.active_backend.is_empty()).then_some(engine.active_backend);
+                self.engine_renderer_backend =
+                    (!engine.renderer_backend.is_empty()).then_some(engine.renderer_backend);
+                self.engine_adapter_name =
+                    (!engine.adapter_name.is_empty()).then_some(engine.adapter_name);
+                self.engine_source_video_fps = engine.source_video_fps;
+                self.engine_effective_max_fps = engine.effective_max_fps;
+                self.engine_unlimited_fps = engine.unlimited_fps;
                 if !engine.monitors.is_empty() {
                     self.engine_monitors = engine.monitors;
                 }
@@ -1478,6 +1746,11 @@ impl UiState {
                 self.daemon_connected = false;
                 self.engine_safe_mode = false;
                 self.engine_active_backend = None;
+                self.engine_renderer_backend = None;
+                self.engine_adapter_name = None;
+                self.engine_source_video_fps = None;
+                self.engine_effective_max_fps = None;
+                self.engine_unlimited_fps = false;
             }
         }
     }
@@ -1509,6 +1782,9 @@ impl UiState {
             Err(reason) => {
                 self.daemon_connected = false;
                 self.engine_active_backend = None;
+                self.engine_source_video_fps = None;
+                self.engine_effective_max_fps = None;
+                self.engine_unlimited_fps = false;
                 let msg = if reason == ENGINE_EXE_MISSING_SENTINEL {
                     self.catalog.t("common.engine_exe_missing").to_string()
                 } else {
@@ -1527,6 +1803,9 @@ impl UiState {
                 self.daemon_connected = false;
                 self.engine_safe_mode = false;
                 self.engine_active_backend = None;
+                self.engine_source_video_fps = None;
+                self.engine_effective_max_fps = None;
+                self.engine_unlimited_fps = false;
                 self.engine_error = None;
                 self.set_status(self.catalog.t("common.engine_offline").to_string(), false);
             }
@@ -1600,6 +1879,8 @@ impl UiState {
         match map_ipc_ack(self.ipc.send(&IpcRequest::ApplyConfig)) {
             IpcAckOutcome::Ok => {
                 self.daemon_connected = true;
+                self.pending_engine_state_refresh =
+                    Some(Instant::now() + Duration::from_millis(350));
                 self.set_status(self.catalog.t("settings.saved_applied").to_string(), false);
             }
             IpcAckOutcome::Rejected(reason) => {
@@ -1850,6 +2131,31 @@ impl UiState {
 
     /// Signals background addon/boost workers to cancel and waits briefly so child processes exit cleanly.
     pub fn shutdown_background_workers(&mut self) {
+        self.signal_all_background_cancels();
+        self.hover_preview.stop_and_clear();
+        self.update_check_rx = None;
+        self.update_check_running = false;
+        self.boost_meta_rx = None;
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline && self.has_active_background_workers() {
+            self.poll_thumbnails();
+            self.poll_optimize_progress();
+            self.poll_remote_catalog();
+            self.poll_upscale_progress();
+            thread::sleep(Duration::from_millis(25));
+        }
+        self.clear_upscale_worker_state();
+        self.boost_eta.reset();
+        self.remote_catalog_fetch_rx = None;
+        self.remote_catalog_fetching = false;
+        self.remote_catalog_preview_rx = None;
+        self.remote_catalog_install_rx = None;
+        self.remote_catalog_install_id = None;
+        cleanup_catalog_part_files(&self.catalog_paths());
+        cleanup_stale_upscale_temp_dirs(&self.paths.base_dir);
+    }
+
+    fn signal_all_background_cancels(&self) {
         if let Some(ref cancel) = self.boost_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -1859,36 +2165,760 @@ impl UiState {
         if let Some(ref cancel) = self.optimize_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(ref cancel) = self.upscale_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(ref abort) = self.upscale_abort_handle {
+            abort.abort();
+        }
         if let Some(ref cancel) = self.thumb_cancel {
             cancel.store(true, Ordering::Release);
         }
-        self.update_check_rx = None;
-        self.update_check_running = false;
-        self.boost_meta_rx = None;
-        let deadline = Instant::now() + Duration::from_millis(1500);
-        while Instant::now() < deadline {
-            let boost_busy = self
-                .boost_worker_active
+        if let Some(ref cancel) = self.remote_catalog_fetch_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(ref cancel) = self.remote_catalog_preview_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(ref cancel) = self.remote_catalog_install_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn has_active_background_workers(&self) -> bool {
+        let active =
+            |opt: &Option<Arc<AtomicBool>>| opt.as_ref().is_some_and(|f| f.load(Ordering::Acquire));
+        active(&self.boost_worker_active)
+            || active(&self.addon_worker_active)
+            || active(&self.optimize_worker_active)
+            || active(&self.thumb_worker_active)
+            || active(&self.upscale_active)
+            || self.is_remote_catalog_fetch_busy()
+            || self.is_remote_catalog_preview_busy()
+            || self.is_remote_catalog_install_busy()
+            || self.hover_preview.is_busy()
+    }
+
+    pub fn is_realesrgan_ready(&self) -> bool {
+        let status_ok =
+            self.addon_specs
+                .iter()
+                .zip(self.addon_statuses.iter())
+                .any(|(spec, status)| {
+                    spec.kind == AddonKind::RealEsrgan
+                        && matches!(
+                            status,
+                            AddonStatus::InstalledLocal { .. }
+                                | AddonStatus::InstalledSystem { .. }
+                        )
+                });
+        status_ok
+            && resolve_realesrgan_exe_for_mode(&self.paths.addons_dir, self.paths.portable)
+                .is_some()
+    }
+
+    pub fn is_upscale_tools_ready(&self) -> bool {
+        self.is_ffmpeg_ready()
+            && self.is_realesrgan_ready()
+            && resolve_ffmpeg_exe_for_mode(&self.paths.addons_dir, self.paths.portable).is_some()
+            && resolve_ffprobe_exe_for_mode(&self.paths.addons_dir, self.paths.portable).is_some()
+    }
+
+    pub fn is_upscale_worker_busy(&self) -> bool {
+        self.upscale_running
+            || self.upscale_rx.is_some()
+            || self
+                .upscale_active
                 .as_ref()
-                .is_some_and(|f| f.load(Ordering::Acquire));
-            let addon_busy = self
-                .addon_worker_active
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::Acquire));
-            let optimize_busy = self
-                .optimize_worker_active
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::Acquire));
-            let thumb_busy = self
-                .thumb_worker_active
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::Acquire));
-            if !boost_busy && !addon_busy && !optimize_busy && !thumb_busy {
-                break;
+                .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    pub fn start_video_upscale(&mut self) {
+        if self.is_upscale_worker_busy() {
+            self.set_status(self.catalog.t("upscale.worker_busy").to_string(), false);
+            return;
+        }
+        if self.library_locked {
+            let msg = self
+                .catalog
+                .t_args("error.state_file_locked", &[("file", "library.json")]);
+            self.set_status(msg, true);
+            return;
+        }
+        let Some(entry) = self
+            .selected_entry_id
+            .as_deref()
+            .and_then(|id| self.library.get(id))
+            .filter(|e| e.kind == PackageKind::Video && !e.missing)
+            .cloned()
+        else {
+            return;
+        };
+        let (Some(ffmpeg_exe), Some(ffprobe_exe), Some(realesrgan_exe)) = (
+            resolve_ffmpeg_exe_for_mode(&self.paths.addons_dir, self.paths.portable),
+            resolve_ffprobe_exe_for_mode(&self.paths.addons_dir, self.paths.portable),
+            resolve_realesrgan_exe_for_mode(&self.paths.addons_dir, self.paths.portable),
+        ) else {
+            self.set_status(self.catalog.t("upscale.requires_tools").to_string(), true);
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let abort_handle = ChildAbortHandle::default();
+        let active = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::channel();
+        let req = UpscaleRequest {
+            base_dir: self.paths.base_dir.clone(),
+            source_path: entry.source_path,
+            target: self.upscale_target,
+            style: self.upscale_model,
+            tools: UpscaleTools {
+                ffmpeg_exe,
+                ffprobe_exe,
+                realesrgan_exe,
+            },
+            username_hint: std::env::var("USERNAME").ok(),
+        };
+        self.upscale_cancel = Some(Arc::clone(&cancel));
+        self.upscale_abort_handle = Some(abort_handle.clone());
+        self.upscale_active = Some(Arc::clone(&active));
+        self.upscale_rx = Some(rx);
+        self.upscale_running = true;
+        self.upscale_stage = Some(UpscaleProgress::Extracting);
+        self.upscale_done_frames = 0;
+        self.upscale_total_frames = 0;
+        self.upscale_eta.reset();
+        self.upscale_eta
+            .update_at("extracting", 0, None, Instant::now());
+        self.upscale_last_error = None;
+        thread::spawn(move || {
+            let _guard = ActiveFlagGuard(active);
+            let tx_ev = tx.clone();
+            let res = execute_upscale_pipeline(req, cancel, abort_handle, move |ev| {
+                let _ = tx_ev.send(ev);
+            });
+            if let Err(err_ev) = res {
+                let _ = tx.send(err_ev);
             }
-            self.poll_thumbnails();
-            self.poll_optimize_progress();
-            thread::sleep(Duration::from_millis(25));
+        });
+    }
+
+    pub fn cancel_video_upscale(&mut self) {
+        if let Some(ref cancel) = self.upscale_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(ref abort) = self.upscale_abort_handle {
+            abort.abort();
+        }
+        self.upscale_running = false;
+        self.upscale_stage = None;
+        self.upscale_rx = None;
+        self.upscale_cancel = None;
+        self.upscale_abort_handle = None;
+        self.upscale_done_frames = 0;
+        self.upscale_total_frames = 0;
+        self.upscale_eta.reset();
+        self.set_status(self.catalog.t("upscale.cancelled").to_string(), false);
+    }
+
+    fn finish_upscale_completed(&mut self, out_path: &Path) {
+        match self.library.import_media_file(out_path, None) {
+            Ok(entry) => {
+                let title = entry.title.clone();
+                let entry_id = entry.id.clone();
+                let _ = self.save_library();
+                self.backfill_thumbnails();
+                self.upscale_last_error = None;
+                let msg = self
+                    .catalog
+                    .t_args("upscale.completed", &[("title", &title)]);
+                self.set_status(msg, false);
+                if self.upscale_auto_apply {
+                    self.select_entry(&entry_id);
+                    self.apply_selected_wallpaper();
+                }
+            }
+            Err(err) => {
+                let reason = err.to_string();
+                self.upscale_last_error = Some(reason.clone());
+                let msg = self
+                    .catalog
+                    .t_args("upscale.failed", &[("reason", &reason)]);
+                self.set_status(msg, true);
+            }
+        }
+    }
+
+    fn clear_upscale_worker_state(&mut self) {
+        self.upscale_rx = None;
+        self.upscale_cancel = None;
+        self.upscale_abort_handle = None;
+        self.upscale_running = false;
+        self.upscale_stage = None;
+        self.upscale_done_frames = 0;
+        self.upscale_total_frames = 0;
+        self.upscale_eta.reset();
+    }
+
+    pub fn poll_upscale_progress(&mut self) {
+        let Some(ref rx) = self.upscale_rx else {
+            return;
+        };
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => events.push(ev),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        let mut finished = false;
+        for ev in events {
+            match ev {
+                UpscaleEvent::Progress(UpscaleProgress::Extracting) => {
+                    self.upscale_stage = Some(UpscaleProgress::Extracting);
+                    self.upscale_done_frames = 0;
+                    self.upscale_total_frames = 0;
+                    self.upscale_eta
+                        .update_at("extracting", 0, None, Instant::now());
+                }
+                UpscaleEvent::Progress(UpscaleProgress::Upscaling {
+                    done_frames,
+                    total_frames,
+                }) => {
+                    self.upscale_done_frames = done_frames;
+                    self.upscale_total_frames = total_frames;
+                    self.upscale_eta.update_at(
+                        "upscaling",
+                        done_frames,
+                        Some(total_frames),
+                        Instant::now(),
+                    );
+                    self.upscale_stage = Some(UpscaleProgress::Upscaling {
+                        done_frames,
+                        total_frames,
+                    });
+                }
+                UpscaleEvent::Progress(UpscaleProgress::Encoding) => {
+                    self.upscale_stage = Some(UpscaleProgress::Encoding);
+                    self.upscale_eta
+                        .update_at("encoding", 0, None, Instant::now());
+                }
+                UpscaleEvent::Progress(UpscaleProgress::Completed(out_path)) => {
+                    self.clear_upscale_worker_state();
+                    self.finish_upscale_completed(&out_path);
+                    finished = true;
+                }
+                UpscaleEvent::Cancelled => {
+                    self.clear_upscale_worker_state();
+                    self.set_status(self.catalog.t("upscale.cancelled").to_string(), false);
+                    finished = true;
+                }
+                UpscaleEvent::Failed(reason) => {
+                    self.clear_upscale_worker_state();
+                    self.upscale_last_error = Some(reason.clone());
+                    let msg = self
+                        .catalog
+                        .t_args("upscale.failed", &[("reason", &reason)]);
+                    self.set_status(msg, true);
+                    finished = true;
+                }
+            }
+        }
+        if disconnected && !finished {
+            self.clear_upscale_worker_state();
+            let reason = self.catalog.t("addons.worker_disconnected").to_string();
+            self.upscale_last_error = Some(reason.clone());
+            self.set_status(reason, true);
+        }
+    }
+
+    pub fn catalog_paths(&self) -> CatalogPaths {
+        CatalogPaths::from_base_dir(&self.paths.base_dir)
+    }
+
+    pub fn configured_catalog_repo(&self) -> Option<String> {
+        self.config
+            .general
+            .catalog_repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| validate_catalog_repo(s).ok())
+    }
+
+    pub fn save_catalog_repo(&mut self) -> Result<(), String> {
+        let trimmed = self.remote_catalog_repo_draft.trim();
+        let normalized = if trimmed.is_empty() {
+            Some(String::new())
+        } else {
+            match validate_catalog_repo(trimmed) {
+                Ok(slug) => Some(slug),
+                Err(_) => {
+                    let msg = self.catalog.t("catalog.repo_invalid").to_string();
+                    self.set_status(msg.clone(), true);
+                    return Err(msg);
+                }
+            }
+        };
+        if self.config_locked {
+            let msg = self
+                .catalog
+                .t_args("error.state_file_locked", &[("file", "config.toml")]);
+            self.set_status(msg.clone(), true);
+            return Err(msg);
+        }
+        let mut candidate = self.config.clone();
+        candidate.general.catalog_repo = normalized.clone();
+        if let Err(err) = save_config(&self.paths.config_file, &candidate) {
+            let msg = err.to_string();
+            self.set_status(msg.clone(), true);
+            return Err(msg);
+        }
+        self.config = candidate;
+        self.remote_catalog_repo_draft = normalized.unwrap_or_default();
+        self.remote_catalog_loaded_once = false;
+        self.set_status(self.catalog.t("settings.saved").to_string(), false);
+        Ok(())
+    }
+
+    pub fn is_remote_catalog_fetch_busy(&self) -> bool {
+        self.remote_catalog_fetching
+            || self
+                .remote_catalog_fetch_active
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    pub fn is_remote_catalog_preview_busy(&self) -> bool {
+        self.remote_catalog_preview_active
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    pub fn is_remote_catalog_install_busy(&self) -> bool {
+        self.remote_catalog_install_id.is_some()
+            || self
+                .remote_catalog_install_active
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    pub fn open_catalog_page(&mut self) {
+        if self.remote_catalog_manifest.is_none() {
+            if let Ok(Some(cached)) = load_catalog_cache(&self.catalog_paths().cache_file) {
+                self.remote_catalog_manifest = Some(cached);
+                self.remote_catalog_loaded_from_cache = true;
+                self.start_catalog_previews();
+            }
+        }
+        if !self.remote_catalog_loaded_once && self.configured_catalog_repo().is_some() {
+            self.remote_catalog_loaded_once = true;
+            self.refresh_remote_catalog();
+        }
+    }
+
+    pub fn refresh_remote_catalog(&mut self) {
+        if self.is_remote_catalog_fetch_busy() {
+            return;
+        }
+        let Some(repo) = self.configured_catalog_repo() else {
+            self.remote_catalog_error =
+                Some(self.catalog.t("catalog.unconfigured_hint").to_string());
+            return;
+        };
+        let cache_file = self.catalog_paths().cache_file;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::channel();
+        self.remote_catalog_fetching = true;
+        self.remote_catalog_error = None;
+        self.remote_catalog_preview_failed.clear();
+        self.hover_preview.clear_failed();
+        self.hover_preview.stop_and_clear();
+        self.remote_catalog_fetch_rx = Some(rx);
+        self.remote_catalog_fetch_cancel = Some(Arc::clone(&cancel));
+        self.remote_catalog_fetch_active = Some(Arc::clone(&active));
+        thread::spawn(move || {
+            let res = fetch_catalog_manifest_live(&repo, &cache_file)
+                .map(|m| (m, false))
+                .or_else(|live_err| match load_catalog_cache(&cache_file) {
+                    Ok(Some(cached)) => Ok((cached, true)),
+                    _ => Err(live_err.to_string()),
+                });
+            active.store(false, Ordering::Release);
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn start_catalog_previews(&mut self) {
+        if self.is_remote_catalog_preview_busy() {
+            return;
+        }
+        let Some(ref manifest) = self.remote_catalog_manifest else {
+            return;
+        };
+        let paths = self.catalog_paths();
+        let pending: Vec<CatalogItem> = manifest
+            .items
+            .iter()
+            .filter(|item| {
+                !self.remote_catalog_preview_failed.contains(&item.id)
+                    && !paths.preview_path_for(item).is_file()
+            })
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::channel();
+        self.remote_catalog_preview_rx = Some(rx);
+        self.remote_catalog_preview_cancel = Some(Arc::clone(&cancel));
+        self.remote_catalog_preview_active = Some(Arc::clone(&active));
+        thread::spawn(move || {
+            for item in pending {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let res = download_catalog_preview_with_validator(
+                    &item,
+                    &paths,
+                    &cancel,
+                    validate_staged_preview_image,
+                )
+                .map_err(|e| e.to_string());
+                if tx.send((item.id, res)).is_err() {
+                    break;
+                }
+            }
+            active.store(false, Ordering::Release);
+        });
+    }
+
+    pub fn catalog_item_action_state(&self, item: &CatalogItem) -> CatalogActionState {
+        if self.remote_catalog_install_id.as_deref() == Some(item.id.as_str()) {
+            return CatalogActionState::Downloading {
+                downloaded: self.remote_catalog_install_downloaded,
+                total: self.remote_catalog_install_total.max(item.size_bytes),
+                stage: self.remote_catalog_install_stage.clone(),
+            };
+        }
+        if let Some(entry) = self.library.find_by_catalog_id(&item.id) {
+            if !entry.missing && entry.source_path.is_file() {
+                return CatalogActionState::Apply {
+                    entry_id: entry.id.clone(),
+                };
+            }
+        }
+        CatalogActionState::Install
+    }
+
+    pub fn filtered_catalog_items(&self) -> Vec<CatalogItem> {
+        let Some(ref manifest) = self.remote_catalog_manifest else {
+            return Vec::new();
+        };
+        let q = self.remote_catalog_search.trim().to_lowercase();
+        manifest
+            .items
+            .iter()
+            .filter(|item| {
+                if q.is_empty() {
+                    return true;
+                }
+                item.id.to_lowercase().contains(&q)
+                    || item.title_en.to_lowercase().contains(&q)
+                    || item.title_vi.to_lowercase().contains(&q)
+                    || item.tags.iter().any(|t| t.to_lowercase().contains(&q))
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn selected_catalog_item(&self) -> Option<CatalogItem> {
+        let id = self.remote_catalog_selected_id.as_deref()?;
+        self.remote_catalog_manifest
+            .as_ref()?
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+    }
+
+    pub fn start_catalog_install(&mut self, item: CatalogItem) {
+        if self.is_remote_catalog_install_busy() {
+            self.set_status(self.catalog.t("catalog.worker_busy").to_string(), true);
+            return;
+        }
+        let paths = self.catalog_paths();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::channel();
+        let item_id = item.id.clone();
+        self.remote_catalog_install_id = Some(item_id.clone());
+        self.remote_catalog_install_downloaded = 0;
+        self.remote_catalog_install_total = item.size_bytes;
+        self.remote_catalog_install_stage = "download".to_string();
+        self.remote_catalog_install_rx = Some(rx);
+        self.remote_catalog_install_cancel = Some(Arc::clone(&cancel));
+        self.remote_catalog_install_active = Some(Arc::clone(&active));
+        thread::spawn(move || {
+            let preview = paths.preview_path_for(&item);
+            let preview_opt = preview.is_file().then_some(preview);
+            let res = download_and_verify_catalog_video_with_progress(
+                &item,
+                &paths,
+                &cancel,
+                |stage, downloaded, total| {
+                    let _ = tx.send(CatalogInstallEvent::Progress {
+                        id: item.id.clone(),
+                        stage: stage.to_string(),
+                        downloaded,
+                        total,
+                    });
+                },
+            );
+            active.store(false, Ordering::Release);
+            let event = match res {
+                Ok(video_path) => CatalogInstallEvent::Completed {
+                    item: Box::new(item),
+                    video_path,
+                    preview_path: preview_opt,
+                },
+                Err(_) if cancel.load(Ordering::Acquire) => CatalogInstallEvent::Cancelled,
+                Err(err) => CatalogInstallEvent::Failed {
+                    reason: err.to_string(),
+                },
+            };
+            let _ = tx.send(event);
+        });
+    }
+
+    pub fn cancel_catalog_install(&mut self) {
+        if let Some(ref cancel) = self.remote_catalog_install_cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        cleanup_catalog_part_files(&self.catalog_paths());
+        self.remote_catalog_install_id = None;
+        self.remote_catalog_install_rx = None;
+        self.remote_catalog_install_downloaded = 0;
+        self.remote_catalog_install_total = 0;
+        self.remote_catalog_install_stage.clear();
+        self.set_status(self.catalog.t("catalog.cancelled").to_string(), false);
+    }
+
+    pub fn apply_catalog_item(&mut self, catalog_id: &str) {
+        let Some(entry_id) = self
+            .library
+            .find_by_catalog_id(catalog_id)
+            .filter(|e| !e.missing && e.source_path.is_file())
+            .map(|e| e.id.clone())
+        else {
+            return;
+        };
+        self.select_entry(&entry_id);
+        self.apply_selected_wallpaper();
+    }
+
+    pub fn texture_for_catalog_item(
+        &mut self,
+        ctx: &egui::Context,
+        item: &CatalogItem,
+    ) -> Option<egui::TextureId> {
+        let path = self.catalog_paths().preview_path_for(item);
+        if !path.is_file() || self.remote_catalog_preview_failed.contains(&item.id) {
+            return None;
+        }
+        if let Some((cached_path, handle)) = self.remote_catalog_preview_textures.get(&item.id) {
+            if *cached_path == path {
+                return Some(handle.id());
+            }
+        }
+        let img = load_preview_color_image(&path)?;
+        let handle = ctx.load_texture(
+            format!("catalog_preview_{}", item.id),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        let tex_id = handle.id();
+        self.remote_catalog_preview_textures
+            .insert(item.id.clone(), (path, handle));
+        Some(tex_id)
+    }
+
+    pub fn sync_hover_preview(&mut self, ctx: &egui::Context) -> Option<Duration> {
+        let paths = self.catalog_paths();
+        let items = self
+            .remote_catalog_manifest
+            .as_ref()
+            .map(|m| m.items.as_slice())
+            .unwrap_or(&[]);
+        self.hover_preview.sync_and_advance(ctx, &paths, items)
+    }
+
+    pub fn poll_remote_catalog(&mut self) {
+        self.poll_remote_catalog_fetch();
+        self.poll_remote_catalog_previews();
+        self.poll_remote_catalog_install();
+    }
+
+    fn poll_remote_catalog_fetch(&mut self) {
+        let Some(ref rx) = self.remote_catalog_fetch_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok((manifest, from_cache))) => {
+                self.remote_catalog_fetch_rx = None;
+                self.remote_catalog_fetching = false;
+                self.remote_catalog_manifest = Some(manifest);
+                self.remote_catalog_loaded_from_cache = from_cache;
+                self.remote_catalog_error = None;
+                self.start_catalog_previews();
+            }
+            Ok(Err(reason)) => {
+                self.remote_catalog_fetch_rx = None;
+                self.remote_catalog_fetching = false;
+                let msg = self
+                    .catalog
+                    .t_args("catalog.fetch_failed", &[("reason", &reason)]);
+                self.remote_catalog_error = Some(msg.clone());
+                self.set_status(msg, true);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.remote_catalog_fetch_rx = None;
+                self.remote_catalog_fetching = false;
+                self.remote_catalog_error =
+                    Some(self.catalog.t("addons.worker_disconnected").to_string());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn poll_remote_catalog_previews(&mut self) {
+        let Some(ref rx) = self.remote_catalog_preview_rx else {
+            return;
+        };
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok((id, Ok(_))) => {
+                    self.remote_catalog_preview_failed.remove(&id);
+                    self.remote_catalog_preview_textures.remove(&id);
+                }
+                Ok((id, Err(err))) => {
+                    tracing::warn!(catalog_id = %id, error = %err, "catalog preview download failed");
+                    self.remote_catalog_preview_failed.insert(id);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if disconnected {
+            self.remote_catalog_preview_rx = None;
+        }
+    }
+
+    fn handle_catalog_install_event(&mut self, ev: CatalogInstallEvent) -> bool {
+        match ev {
+            CatalogInstallEvent::Progress {
+                id,
+                stage,
+                downloaded,
+                total,
+            } => {
+                self.remote_catalog_install_id = Some(id);
+                self.remote_catalog_install_stage = stage;
+                self.remote_catalog_install_downloaded = downloaded;
+                self.remote_catalog_install_total = total;
+                false
+            }
+            CatalogInstallEvent::Completed {
+                item,
+                video_path,
+                preview_path,
+            } => {
+                let title = item
+                    .localized_title(self.config.general.language)
+                    .to_string();
+                let dims = parse_resolution(&item.resolution);
+                match self.library.upsert_catalog_media_entry(CatalogMediaImport {
+                    catalog_id: item.id,
+                    title: title.clone(),
+                    source_path: video_path,
+                    preview_path,
+                    fps: item.fps,
+                    dimensions: dims,
+                    tags: item.tags,
+                }) {
+                    Ok(_) => {
+                        let _ = self.save_library();
+                        let msg = self
+                            .catalog
+                            .t_args("catalog.installed", &[("title", &title)]);
+                        self.set_status(msg, false);
+                    }
+                    Err(err) => {
+                        let msg = self
+                            .catalog
+                            .t_args("catalog.install_failed", &[("reason", &err.to_string())]);
+                        self.set_status(msg, true);
+                    }
+                }
+                true
+            }
+            CatalogInstallEvent::Cancelled => {
+                self.set_status(self.catalog.t("catalog.cancelled").to_string(), false);
+                true
+            }
+            CatalogInstallEvent::Failed { reason } => {
+                let msg = self
+                    .catalog
+                    .t_args("catalog.install_failed", &[("reason", &reason)]);
+                self.set_status(msg, true);
+                true
+            }
+        }
+    }
+
+    fn poll_remote_catalog_install(&mut self) {
+        let Some(ref rx) = self.remote_catalog_install_rx else {
+            return;
+        };
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => events.push(ev),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        let mut finished = false;
+        for ev in events {
+            finished |= self.handle_catalog_install_event(ev);
+        }
+        if disconnected && !finished {
+            let msg = self.catalog.t("addons.worker_disconnected").to_string();
+            self.set_status(msg, true);
+            finished = true;
+        }
+        if finished {
+            self.remote_catalog_install_rx = None;
+            self.remote_catalog_install_id = None;
+            self.remote_catalog_install_cancel = None;
+            self.remote_catalog_install_downloaded = 0;
+            self.remote_catalog_install_total = 0;
+            self.remote_catalog_install_stage.clear();
         }
     }
 
@@ -1944,22 +2974,30 @@ impl UiState {
         {
             return Err(self.catalog.t("addons.invalid_filename").to_string());
         }
-        let dest_dir = self.paths.addons_dir.join(&spec.id);
-        std::fs::create_dir_all(&dest_dir).map_err(|err| err.to_string())?;
-        let final_exe = dest_dir.join(&spec.system_exe_name);
-        let part_exe = dest_dir.join(format!("{}.part", spec.system_exe_name));
-        std::fs::copy(chosen_exe, &part_exe).map_err(|err| {
-            let _ = std::fs::remove_file(&part_exe);
-            err.to_string()
-        })?;
-        std::fs::rename(&part_exe, &final_exe).map_err(|err| {
-            let _ = std::fs::remove_file(&part_exe);
-            err.to_string()
-        })?;
-
-        if spec.kind == AddonKind::Ffmpeg {
-            if let Some(parent) = chosen_exe.parent() {
-                copy_ffmpeg_sibling_dlls(parent, &dest_dir);
+        if spec.kind == AddonKind::RealEsrgan {
+            let parent = chosen_exe
+                .parent()
+                .ok_or_else(|| self.catalog.t("upscale.missing_models").to_string())?;
+            validate_realesrgan_models_dir(parent)
+                .map_err(|_| self.catalog.t("upscale.missing_models").to_string())?;
+            stage_and_swap_realesrgan(chosen_exe, parent, &self.paths.addons_dir, &spec)?;
+        } else {
+            let dest_dir = self.paths.addons_dir.join(&spec.id);
+            std::fs::create_dir_all(&dest_dir).map_err(|err| err.to_string())?;
+            let final_exe = dest_dir.join(&spec.system_exe_name);
+            let part_exe = dest_dir.join(format!("{}.part", spec.system_exe_name));
+            std::fs::copy(chosen_exe, &part_exe).map_err(|err| {
+                let _ = std::fs::remove_file(&part_exe);
+                err.to_string()
+            })?;
+            std::fs::rename(&part_exe, &final_exe).map_err(|err| {
+                let _ = std::fs::remove_file(&part_exe);
+                err.to_string()
+            })?;
+            if spec.kind == AddonKind::Ffmpeg {
+                if let Some(parent) = chosen_exe.parent() {
+                    copy_ffmpeg_sibling_dlls(parent, &dest_dir);
+                }
             }
         }
         if let Some(slot) = self.addon_statuses.get_mut(idx) {
@@ -2312,6 +3350,8 @@ impl UiState {
         let (tx, rx) = mpsc::channel();
         self.boost_warning = None;
         self.boost_detail.clear();
+        self.boost_eta.reset();
+        self.boost_eta.update_at("extract", 0, None, Instant::now());
         self.boost_job.start("extract");
         self.boost_cancel = Some(Arc::clone(&cancel));
         self.boost_worker_active = Some(Arc::clone(&active));
@@ -2347,9 +3387,66 @@ impl UiState {
         }
         self.boost_job.cancel();
         self.boost_detail.clear();
+        self.boost_eta.reset();
         self.boost_rx = None;
         self.boost_cancel = None;
         self.refresh_cache_sizes();
+    }
+
+    fn update_boost_eta(&mut self, stage: &str, detail: &str) {
+        let (done, total) = match parse_done_total_prefix(detail) {
+            Some((d, t)) => (d, Some(t)),
+            None => (0, None),
+        };
+        self.boost_eta.update_at(stage, done, total, Instant::now());
+    }
+
+    fn apply_boost_event(&mut self, ev: BoostEvent) -> bool {
+        match ev {
+            BoostEvent::Progress {
+                stage,
+                overall,
+                detail,
+                ..
+            } => {
+                self.update_boost_eta(stage.as_str(), &detail);
+                self.boost_detail = detail;
+                self.boost_job.update_progress(overall, stage.as_str());
+                false
+            }
+            BoostEvent::Completed { output_path } => {
+                let path_str = output_path.display().to_string();
+                self.boost_job.complete(output_path);
+                self.boost_detail.clear();
+                self.boost_warning = None;
+                let msg = self
+                    .catalog
+                    .t_args("addons.boost_completed", &[("path", &path_str)]);
+                self.set_status(msg, false);
+                self.refresh_cache_sizes();
+                true
+            }
+            BoostEvent::Cancelled => {
+                self.boost_job.cancel();
+                self.boost_detail.clear();
+                self.refresh_cache_sizes();
+                true
+            }
+            BoostEvent::Failed { stage, reason } => {
+                self.boost_job.state = BoostJobState::Failed {
+                    reason: reason.clone(),
+                };
+                self.boost_detail.clear();
+                let msg = self.catalog.t_args(
+                    "addons.boost_failed",
+                    &[("stage", &stage), ("reason", &reason)],
+                );
+                self.boost_warning = Some(msg.clone());
+                self.set_status(msg, true);
+                self.refresh_cache_sizes();
+                true
+            }
+        }
     }
 
     pub fn poll_boost_progress(&mut self) {
@@ -2370,49 +3467,7 @@ impl UiState {
         }
         let mut finished = false;
         for ev in events {
-            match ev {
-                BoostEvent::Progress {
-                    stage,
-                    overall,
-                    detail,
-                    ..
-                } => {
-                    self.boost_detail = detail;
-                    self.boost_job.update_progress(overall, stage.as_str());
-                }
-                BoostEvent::Completed { output_path } => {
-                    let path_str = output_path.display().to_string();
-                    self.boost_job.complete(output_path);
-                    self.boost_detail.clear();
-                    self.boost_warning = None;
-                    let msg = self
-                        .catalog
-                        .t_args("addons.boost_completed", &[("path", &path_str)]);
-                    self.set_status(msg, false);
-                    self.refresh_cache_sizes();
-                    finished = true;
-                }
-                BoostEvent::Cancelled => {
-                    self.boost_job.cancel();
-                    self.boost_detail.clear();
-                    self.refresh_cache_sizes();
-                    finished = true;
-                }
-                BoostEvent::Failed { stage, reason } => {
-                    self.boost_job.state = BoostJobState::Failed {
-                        reason: reason.clone(),
-                    };
-                    self.boost_detail.clear();
-                    let msg = self.catalog.t_args(
-                        "addons.boost_failed",
-                        &[("stage", &stage), ("reason", &reason)],
-                    );
-                    self.boost_warning = Some(msg.clone());
-                    self.set_status(msg, true);
-                    self.refresh_cache_sizes();
-                    finished = true;
-                }
-            }
+            finished |= self.apply_boost_event(ev);
         }
         if disconnected && !finished {
             let reason = self
@@ -2429,6 +3484,7 @@ impl UiState {
             finished = true;
         }
         if finished {
+            self.boost_eta.reset();
             self.boost_rx = None;
             self.boost_cancel = None;
         }
@@ -2719,6 +3775,130 @@ fn copy_ffmpeg_sibling_dlls(src_dir: &Path, dest_dir: &Path) {
     }
 }
 
+fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+        let path = entry.path();
+        let target = dest.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else if path.is_file() {
+            std::fs::copy(&path, &target).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_and_swap_realesrgan(
+    chosen_exe: &Path,
+    src_parent: &Path,
+    addons_dir: &Path,
+    spec: &AddonSpec,
+) -> Result<(), String> {
+    let gen = ADDON_GEN.fetch_add(1, Ordering::Relaxed);
+    let staging = addons_dir.join(format!(".locate-realesrgan-{}-{gen}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    let copy_res = (|| -> Result<(), String> {
+        std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+        std::fs::copy(chosen_exe, staging.join(&spec.system_exe_name))
+            .map_err(|e| e.to_string())?;
+        if let Ok(entries) = std::fs::read_dir(src_parent) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                {
+                    std::fs::copy(&p, staging.join(entry.file_name()))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        copy_dir_recursive(&src_parent.join("models"), &staging.join("models"))?;
+        validate_realesrgan_models_dir(&staging).map_err(|e| e.to_string())?;
+        swap_commit_addon_dir(addons_dir, spec, &staging, gen)?;
+        Ok(())
+    })();
+    if copy_res.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    copy_res
+}
+
+fn download_addon_archive(
+    spec: &AddonSpec,
+    asset: &ResolvedReleaseAsset,
+    zip_path: &Path,
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<AddonProgress>,
+) -> Result<u64, vela_core::error::VelaError> {
+    let mut last_pct = -1i32;
+    let mut emit_pct = |p: f32| {
+        let whole = p.round() as i32;
+        if whole != last_pct {
+            last_pct = whole;
+            let _ = tx.send(AddonProgress::Downloading {
+                id: spec.id.clone(),
+                percent: p,
+            });
+        }
+    };
+    if spec.kind == AddonKind::RealEsrgan {
+        download_url_to_file_bounded_with_progress(
+            &asset.download_url,
+            zip_path,
+            asset.size_bytes,
+            MAX_REALESRGAN_DOWNLOAD_BYTES,
+            &validate_github_release_asset_url,
+            cancel,
+            &mut emit_pct,
+        )
+    } else {
+        download_url_to_file_with_progress(
+            &asset.download_url,
+            zip_path,
+            asset.size_bytes,
+            cancel,
+            &mut emit_pct,
+        )
+    }
+}
+
+fn verify_addon_archive_sha256(
+    spec: &AddonSpec,
+    asset: &ResolvedReleaseAsset,
+    zip_path: &Path,
+    staging_root: &Path,
+    tx: &mpsc::Sender<AddonProgress>,
+) -> bool {
+    let Some(ref expected) = asset.sha256_hex else {
+        return true;
+    };
+    let _ = tx.send(AddonProgress::Verifying {
+        id: spec.id.clone(),
+    });
+    match sha256_file_hex(zip_path) {
+        Ok(actual) if actual == *expected => true,
+        Ok(_) => {
+            let _ = std::fs::remove_dir_all(staging_root);
+            let _ = tx.send(AddonProgress::Failed {
+                id: spec.id.clone(),
+                reason: "SHA-256 checksum mismatch".to_string(),
+            });
+            false
+        }
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(staging_root);
+            let _ = tx.send(AddonProgress::Failed {
+                id: spec.id.clone(),
+                reason: err.to_string(),
+            });
+            false
+        }
+    }
+}
+
 fn run_addon_task(
     addons_dir: &Path,
     spec: &AddonSpec,
@@ -2754,65 +3934,26 @@ fn run_addon_task(
         });
         return;
     }
-
     let staging_root =
         addons_dir.join(format!(".staging-{}-{}-{gen}", spec.id, std::process::id()));
     let _ = std::fs::remove_dir_all(&staging_root);
     let zip_path = staging_root.join("archive.zip");
-    let mut last_pct = -1i32;
-    if let Err(err) = download_url_to_file_with_progress(
-        &asset.download_url,
-        &zip_path,
-        asset.size_bytes,
-        cancel,
-        |p| {
-            let whole = p.round() as i32;
-            if whole != last_pct {
-                last_pct = whole;
-                let _ = tx.send(AddonProgress::Downloading {
-                    id: spec.id.clone(),
-                    percent: p,
-                });
-            }
-        },
-    ) {
+    if let Err(err) = download_addon_archive(spec, &asset, &zip_path, cancel, tx) {
         let _ = std::fs::remove_dir_all(&staging_root);
-        if cancel.load(Ordering::Relaxed) {
-            let _ = tx.send(AddonProgress::Cancelled);
+        let msg = if cancel.load(Ordering::Relaxed) {
+            AddonProgress::Cancelled
         } else {
-            let _ = tx.send(AddonProgress::Failed {
+            AddonProgress::Failed {
                 id: spec.id.clone(),
                 reason: err.to_string(),
-            });
-        }
+            }
+        };
+        let _ = tx.send(msg);
         return;
     }
-
-    if let Some(ref expected) = asset.sha256_hex {
-        let _ = tx.send(AddonProgress::Verifying {
-            id: spec.id.clone(),
-        });
-        match sha256_file_hex(&zip_path) {
-            Ok(actual) if actual == *expected => {}
-            Ok(_) => {
-                let _ = std::fs::remove_dir_all(&staging_root);
-                let _ = tx.send(AddonProgress::Failed {
-                    id: spec.id.clone(),
-                    reason: "SHA-256 checksum mismatch".to_string(),
-                });
-                return;
-            }
-            Err(err) => {
-                let _ = std::fs::remove_dir_all(&staging_root);
-                let _ = tx.send(AddonProgress::Failed {
-                    id: spec.id.clone(),
-                    reason: err.to_string(),
-                });
-                return;
-            }
-        }
+    if !verify_addon_archive_sha256(spec, &asset, &zip_path, &staging_root, tx) {
+        return;
     }
-
     extract_and_commit_addon(addons_dir, spec, &staging_root, &zip_path, gen, cancel, tx);
 }
 
@@ -2881,6 +4022,16 @@ fn extract_and_commit_addon(
             ),
         });
         return;
+    }
+    if spec.kind == AddonKind::RealEsrgan {
+        if let Err(err) = validate_realesrgan_models_dir(&extracted_dir) {
+            let _ = std::fs::remove_dir_all(staging_root);
+            let _ = tx.send(AddonProgress::Failed {
+                id: spec.id.clone(),
+                reason: err.to_string(),
+            });
+            return;
+        }
     }
     if cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_dir_all(staging_root);
@@ -3375,6 +4526,7 @@ mod tests {
             width: None,
             height: None,
             file_size_bytes: None,
+            catalog_id: None,
             missing: false,
         };
         state.library.upsert(entry);
@@ -4371,6 +5523,299 @@ mod tests {
             state.catalog.t("library.optimize_same_file"),
             "Không thể ghi đè trực tiếp lên tệp video gốc."
         );
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn catalog_ui_state_install_downloading_apply_remove_and_cleanup() {
+        let paths = temp_paths("catalog_ui_state");
+        let mut state = UiState::new_with_paths(paths.clone());
+
+        // Default catalog repo is preconfigured, zero network at boot, and clearing disables it.
+        assert_eq!(
+            state.configured_catalog_repo().as_deref(),
+            Some(vela_core::config::DEFAULT_CATALOG_REPO)
+        );
+        assert!(!state.remote_catalog_fetching);
+        state.remote_catalog_repo_draft = "../bad-repo".to_string();
+        assert!(state.save_catalog_repo().is_err());
+        state.remote_catalog_repo_draft.clear();
+        assert!(state.save_catalog_repo().is_ok());
+        assert!(state.configured_catalog_repo().is_none());
+        let reloaded = load_config(&paths.config_file).unwrap();
+        assert_eq!(reloaded.general.catalog_repo.as_deref(), Some(""));
+
+        // Offline cache fallback loads manifest without network.
+        let cat_paths = state.catalog_paths();
+        let mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isom";
+        let item = CatalogItem {
+            id: "rain-city".to_string(),
+            title_en: "Rain City".to_string(),
+            title_vi: "Phố mưa".to_string(),
+            kind: PackageKind::Video,
+            resolution: "1920x1080".to_string(),
+            fps: 60,
+            duration_sec: 10.0,
+            has_audio: false,
+            size_bytes: mp4.len() as u64,
+            sha256: vela_core::addons::sha256_hex(mp4),
+            download_url: "https://github.com/o/r/releases/download/v1/rain.mp4".to_string(),
+            preview_url: "https://github.com/o/r/releases/download/v1/rain.jpg".to_string(),
+            preview_video_url: None,
+            preview_video_bytes: None,
+            tags: vec!["rain".to_string()],
+            license: "CC0".to_string(),
+        };
+        let manifest = CatalogManifest {
+            schema_version: 1,
+            items: vec![item.clone()],
+        };
+        vela_core::catalog::save_catalog_cache(&cat_paths.cache_file, &manifest).unwrap();
+        state.open_catalog_page();
+        assert!(state.remote_catalog_loaded_from_cache);
+        assert_eq!(state.filtered_catalog_items().len(), 1);
+        assert_eq!(
+            state.catalog_item_action_state(&item),
+            CatalogActionState::Install
+        );
+
+        // Downloading state reflects byte progress and blocks overlapping install worker.
+        let active = Arc::new(AtomicBool::new(true));
+        state.remote_catalog_install_active = Some(Arc::clone(&active));
+        state.remote_catalog_install_id = Some(item.id.clone());
+        state.remote_catalog_install_downloaded = 8;
+        state.remote_catalog_install_total = item.size_bytes;
+        state.remote_catalog_install_stage = "download".to_string();
+        assert!(matches!(
+            state.catalog_item_action_state(&item),
+            CatalogActionState::Downloading {
+                downloaded: 8,
+                total,
+                ..
+            } if total == item.size_bytes
+        ));
+        assert!(state.is_remote_catalog_install_busy());
+
+        // Cancel cleans .part files and returns card to Install.
+        fs::create_dir_all(&cat_paths.media_dir).unwrap();
+        let part = cat_paths.media_dir.join("rain-city.mp4.part");
+        fs::write(&part, b"partial").unwrap();
+        state.cancel_catalog_install();
+        active.store(false, Ordering::Release);
+        assert!(!part.exists());
+        assert_eq!(
+            state.catalog_item_action_state(&item),
+            CatalogActionState::Install
+        );
+
+        // Installed valid MP4 transitions to Apply; missing or removed returns to Install.
+        let media = cat_paths.media_path_for("rain-city");
+        fs::write(&media, mp4).unwrap();
+        let entry = state
+            .library
+            .upsert_catalog_media_entry(CatalogMediaImport {
+                catalog_id: "rain-city".to_string(),
+                title: "Rain City".to_string(),
+                source_path: media.clone(),
+                preview_path: None,
+                fps: 60,
+                dimensions: Some((1920, 1080)),
+                tags: vec!["rain".to_string()],
+            })
+            .unwrap();
+        assert_eq!(
+            state.catalog_item_action_state(&item),
+            CatalogActionState::Apply {
+                entry_id: entry.id.clone()
+            }
+        );
+
+        fs::remove_file(&media).unwrap();
+        state.library.refresh_missing_flags();
+        assert_eq!(
+            state.catalog_item_action_state(&item),
+            CatalogActionState::Install
+        );
+
+        fs::write(&media, mp4).unwrap();
+        state.library.refresh_missing_flags();
+        assert!(matches!(
+            state.catalog_item_action_state(&item),
+            CatalogActionState::Apply { .. }
+        ));
+        state.remove_entry(&entry.id);
+        assert_eq!(
+            state.catalog_item_action_state(&item),
+            CatalogActionState::Install
+        );
+
+        // Shutdown cleans leftover .part files and detaches receivers.
+        fs::write(&part, b"stale").unwrap();
+        state.shutdown_background_workers();
+        assert!(!part.exists());
+        assert!(state.remote_catalog_fetch_rx.is_none());
+        assert!(state.remote_catalog_install_rx.is_none());
+
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn upscale_ui_state_idle_to_completed_auto_apply_and_corrupt_rejected() {
+        let paths = temp_paths("upscale_ui");
+        let mut state = UiState::new_with_paths(paths.clone());
+        state.ipc = IpcClient::with_pipe_name(format!(
+            r"\\.\pipe\vela-upscale-ui-test-{}",
+            std::process::id()
+        ));
+        assert!(!state.is_upscale_worker_busy());
+        assert!(state.upscale_auto_apply);
+
+        let src_dir = paths.base_dir.join("media");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_mp4 = src_dir.join("clip.mp4");
+        let out_mp4 = src_dir.join("clip [2K].mp4");
+        let bad_mp4 = src_dir.join("corrupt [2K].mp4");
+        let mut valid_mp4 = vec![0u8; 32];
+        valid_mp4[4..8].copy_from_slice(b"ftyp");
+        fs::write(&src_mp4, &valid_mp4).unwrap();
+        fs::write(&out_mp4, &valid_mp4).unwrap();
+        fs::write(&bad_mp4, b"garbage").unwrap();
+        let src_entry = state.library.import_media_file(&src_mp4, None).unwrap();
+        state.select_entry(&src_entry.id);
+
+        // Corrupt output must never enter LibraryIndex.
+        let (tx_bad, rx_bad) = mpsc::channel();
+        state.upscale_rx = Some(rx_bad);
+        state.upscale_running = true;
+        assert!(state.is_upscale_worker_busy());
+        tx_bad
+            .send(UpscaleEvent::Progress(UpscaleProgress::Completed(bad_mp4)))
+            .unwrap();
+        state.poll_upscale_progress();
+        assert!(!state.is_upscale_worker_busy());
+        assert_eq!(state.library.entries.len(), 1);
+        assert!(state.upscale_last_error.is_some());
+
+        // Valid Idle -> Upscaling -> Completed + AutoApply imports and selects the new entry.
+        let (tx, rx) = mpsc::channel();
+        state.upscale_rx = Some(rx);
+        state.upscale_running = true;
+        tx.send(UpscaleEvent::Progress(UpscaleProgress::Upscaling {
+            done_frames: 5,
+            total_frames: 10,
+        }))
+        .unwrap();
+        state.poll_upscale_progress();
+        assert_eq!(state.upscale_done_frames, 5);
+        assert_eq!(state.upscale_total_frames, 10);
+
+        tx.send(UpscaleEvent::Progress(UpscaleProgress::Completed(out_mp4)))
+            .unwrap();
+        state.poll_upscale_progress();
+        assert!(!state.is_upscale_worker_busy());
+        assert_eq!(state.library.entries.len(), 2);
+        let selected = state.selected_entry_id.clone().unwrap();
+        assert_ne!(selected, src_entry.id);
+        let entry = state.library.get(&selected).unwrap();
+        assert!(entry.source_path.ends_with("clip [2K].mp4"));
+        assert!(state.library_index_path().is_file());
+
+        // Shutdown cleans leftover temp upscale_* directory.
+        let leftover_dir = paths.base_dir.join("temp").join("upscale_stale_1");
+        fs::create_dir_all(&leftover_dir).unwrap();
+        state.shutdown_background_workers();
+        assert!(!leftover_dir.exists());
+
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn flush_graphics_writes_config_before_reload_and_tracks_live_engine_renderer() {
+        let paths = temp_paths("graphics_flush");
+        let mut state = UiState::new_with_paths(paths.clone());
+        state.settings.renderer = RendererBackend::Vulkan;
+        state.settings.gpu_preference = "rtx 3060".to_string();
+        // Leave unrelated draft dirty to ensure only graphics fields flush here.
+        state.settings.max_fps = 144;
+
+        let flushed = state.flush_pending_graphics_config_if_dirty().unwrap();
+        assert!(flushed);
+        let disk = load_config(&paths.config_file).unwrap();
+        assert_eq!(disk.graphics.renderer, RendererBackend::Vulkan);
+        assert_eq!(disk.graphics.gpu_preference, "rtx 3060");
+        assert_eq!(disk.performance.max_fps, 60);
+        assert!(!state.flush_pending_graphics_config_if_dirty().unwrap());
+
+        state.apply_engine_state_response(Ok(IpcResponse::State(vela_core::ipc::EngineState {
+            active_backend: "ffmpeg-pipe (d3d11va)".to_string(),
+            renderer_backend: "vulkan".to_string(),
+            adapter_name: "NVIDIA GeForce RTX 3060".to_string(),
+            source_video_fps: Some(100.0),
+            effective_max_fps: Some(120),
+            ..Default::default()
+        })));
+        assert_eq!(state.engine_renderer_backend.as_deref(), Some("vulkan"));
+        assert_eq!(
+            state.engine_adapter_name.as_deref(),
+            Some("NVIDIA GeForce RTX 3060")
+        );
+        assert_eq!(
+            state.engine_active_backend.as_deref(),
+            Some("ffmpeg-pipe (d3d11va)")
+        );
+        assert_eq!(state.engine_source_video_fps, Some(100.0));
+        assert_eq!(state.engine_effective_max_fps, Some(120));
+
+        state.apply_engine_state_response(Err("offline".to_string()));
+        assert!(state.engine_renderer_backend.is_none());
+        assert!(state.engine_adapter_name.is_none());
+        assert!(state.engine_active_backend.is_none());
+        assert!(state.engine_source_video_fps.is_none());
+        assert!(state.engine_effective_max_fps.is_none());
+        assert!(!state.engine_unlimited_fps);
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn settings_form_roundtrips_match_video_fps_and_300_cap() {
+        let mut cfg = Config::default();
+        assert!(cfg.performance.match_video_fps);
+        assert!(!cfg.performance.unlimited_fps);
+        cfg.performance.match_video_fps = false;
+        cfg.performance.unlimited_fps = true;
+        cfg.performance.max_fps = 300;
+        let form = SettingsForm::from_config(&cfg);
+        assert!(!form.match_video_fps);
+        assert!(form.unlimited_fps);
+        assert_eq!(form.max_fps, 300);
+        let mut out = Config::default();
+        form.apply_to_config(&mut out);
+        out.normalize();
+        assert!(!out.performance.match_video_fps);
+        assert!(out.performance.unlimited_fps);
+        assert_eq!(out.performance.max_fps, 300);
+    }
+
+    #[test]
+    fn catalog_preview_validator_decodes_part_extension_via_magic_bytes() {
+        let paths = temp_paths("catalog_preview_part");
+        let cat_paths = CatalogPaths::from_base_dir(&paths.base_dir);
+        let jpg_part = cat_paths.previews_dir.join("demo.jpg.part");
+        fs::create_dir_all(&cat_paths.previews_dir).unwrap();
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([40, 120, 200]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cursor, image::ImageFormat::Jpeg).unwrap();
+        fs::write(&jpg_part, cursor.into_inner()).unwrap();
+
+        // Regression: `image::open` fails on `.part`, whereas content sniffing succeeds.
+        assert!(image::open(&jpg_part).is_err());
+        assert!(validate_staged_preview_image(&jpg_part).is_ok());
+
+        // Corrupt bytes written into a `.jpg.part` file must still be rejected.
+        let bad_part = cat_paths.previews_dir.join("bad.jpg.part");
+        fs::write(&bad_part, b"not-a-jpeg").unwrap();
+        assert!(validate_staged_preview_image(&bad_part).is_err());
+
         let _ = fs::remove_dir_all(&paths.base_dir);
     }
 }

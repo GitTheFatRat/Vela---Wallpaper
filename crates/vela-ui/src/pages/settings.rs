@@ -71,7 +71,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
     match state.page {
         NavPage::Displays => show_displays(ui, state, palette),
         NavPage::Performance => show_performance(ui, state, palette),
-        NavPage::Graphics => show_graphics(ui, state),
+        NavPage::Graphics => show_graphics(ui, state, palette),
         _ => {}
     }
 
@@ -183,13 +183,26 @@ fn show_displays(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
         &mut state.settings.start_with_windows,
         state.catalog.t("settings.general.start_with_windows"),
     );
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(state.catalog.t("catalog.repo_label"));
+        ui.add(
+            egui::TextEdit::singleline(&mut state.remote_catalog_repo_draft).desired_width(220.0),
+        );
+        if ui.button(state.catalog.t("catalog.repo_save")).clicked() {
+            let _ = state.save_catalog_repo();
+        }
+    });
 
     show_taskbar_section(ui, state, palette);
 }
 
 fn show_taskbar_section(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
     ui.separator();
-    ui.strong(state.catalog.t("taskbar.title"));
+    ui.colored_label(
+        palette.text_primary,
+        egui::RichText::new(state.catalog.t("taskbar.title")).strong(),
+    );
     ui.add_space(4.0);
     egui::ComboBox::from_label(state.catalog.t("taskbar.style"))
         .selected_text(taskbar_style_label(
@@ -237,6 +250,127 @@ fn show_taskbar_section(ui: &mut egui::Ui, state: &mut UiState, palette: Palette
             );
         }
     }
+    show_taskbar_layout_controls(ui, state, palette);
+}
+
+fn show_taskbar_layout_controls(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
+    ui.add_space(6.0);
+    ui.checkbox(
+        &mut state.settings.taskbar_center_icons,
+        state.catalog.t("taskbar.center_icons"),
+    );
+    ui.add_space(4.0);
+    ui.colored_label(
+        palette.text_secondary,
+        egui::RichText::new(state.catalog.t("taskbar.elements_title")).size(12.0),
+    );
+    let cols = if ui.available_width() >= 400.0 { 2 } else { 1 };
+    egui::Grid::new("taskbar_hide_elements_grid")
+        .num_columns(cols)
+        .spacing([24.0, 4.0])
+        .show(ui, |ui| {
+            let mut items: Vec<(&mut bool, &str)> = vec![
+                (
+                    &mut state.settings.taskbar_hide_start_button,
+                    state.catalog.t("taskbar.hide_start_button"),
+                ),
+                (
+                    &mut state.settings.taskbar_hide_search,
+                    state.catalog.t("taskbar.hide_search"),
+                ),
+                (
+                    &mut state.settings.taskbar_hide_task_view,
+                    state.catalog.t("taskbar.hide_task_view"),
+                ),
+                (
+                    &mut state.settings.taskbar_hide_tray_icons,
+                    state.catalog.t("taskbar.hide_tray_icons"),
+                ),
+                (
+                    &mut state.settings.taskbar_hide_clock,
+                    state.catalog.t("taskbar.hide_clock"),
+                ),
+                (
+                    &mut state.settings.taskbar_hide_action_center,
+                    state.catalog.t("taskbar.hide_action_center"),
+                ),
+                (
+                    &mut state.settings.taskbar_hide_show_desktop,
+                    state.catalog.t("taskbar.hide_show_desktop"),
+                ),
+            ];
+            for (idx, (flag, label)) in items.iter_mut().enumerate() {
+                ui.checkbox(flag, *label);
+                if (idx + 1) % cols == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+    ui.colored_label(
+        palette.text_muted,
+        egui::RichText::new(state.catalog.t("taskbar.restore_hint")).size(11.0),
+    );
+}
+
+/// Formats the live effective max FPS status line for Performance and Diagnostics views.
+pub fn format_effective_max_fps_line(
+    catalog: &Catalog,
+    unlimited_fps: bool,
+    match_video_fps: bool,
+    configured_max_fps: u32,
+    source_video_fps: Option<f64>,
+    engine_effective_max_fps: Option<u32>,
+) -> String {
+    if unlimited_fps && engine_effective_max_fps.is_none() {
+        return catalog
+            .t("settings.performance.effective_unlimited")
+            .to_string();
+    }
+    let effective = match engine_effective_max_fps {
+        Some(v) => v,
+        None => match vela_core::config::resolve_configured_fps_cap(
+            unlimited_fps,
+            configured_max_fps,
+            match_video_fps,
+            source_video_fps,
+        ) {
+            Some(v) => v,
+            None => {
+                return catalog
+                    .t("settings.performance.effective_unlimited")
+                    .to_string();
+            }
+        },
+    };
+    if effective == 0 {
+        return catalog
+            .t("settings.performance.effective_unlimited")
+            .to_string();
+    }
+    if match_video_fps && !unlimited_fps {
+        if let Some(src) = source_video_fps.filter(|v| v.is_finite() && (1.0..=240.0).contains(v)) {
+            let matched =
+                vela_core::config::compute_effective_max_fps(configured_max_fps, true, Some(src));
+            if effective == matched {
+                let src_label = if (src - src.round()).abs() < 0.005 {
+                    format!("{}", src.round() as u32)
+                } else {
+                    format!("{src:.2}")
+                };
+                return catalog.t_args(
+                    "settings.performance.effective_video_fmt",
+                    &[
+                        ("effective", &effective.to_string()),
+                        ("source", &src_label),
+                    ],
+                );
+            }
+        }
+    }
+    catalog.t_args(
+        "settings.performance.effective_manual_fmt",
+        &[("effective", &effective.to_string())],
+    )
 }
 
 fn show_performance(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
@@ -253,10 +387,48 @@ fn show_performance(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
         &mut state.settings.adaptive_fps,
         state.catalog.t("settings.performance.adaptive_fps"),
     );
-    ui.add(
-        egui::Slider::new(&mut state.settings.max_fps, 0..=240)
-            .text(state.catalog.t("settings.performance.max_fps")),
+    ui.checkbox(
+        &mut state.settings.unlimited_fps,
+        state.catalog.t("settings.performance.unlimited_fps"),
     );
+    ui.colored_label(
+        palette.text_muted,
+        egui::RichText::new(state.catalog.t("settings.performance.unlimited_fps_note")).size(11.0),
+    );
+    ui.add_enabled_ui(!state.settings.unlimited_fps, |ui| {
+        ui.checkbox(
+            &mut state.settings.match_video_fps,
+            state.catalog.t("settings.performance.match_video_fps"),
+        );
+        ui.colored_label(
+            palette.text_muted,
+            egui::RichText::new(state.catalog.t("settings.performance.match_video_fps_note"))
+                .size(11.0),
+        );
+        ui.add(
+            egui::Slider::new(&mut state.settings.max_fps, 30..=300)
+                .text(state.catalog.t("settings.performance.max_fps")),
+        );
+    });
+    let effective_line = format_effective_max_fps_line(
+        &state.catalog,
+        if state.daemon_connected {
+            state.engine_unlimited_fps
+        } else {
+            state.config.performance.unlimited_fps
+        },
+        state.config.performance.match_video_fps,
+        state.config.performance.max_fps,
+        state.engine_source_video_fps,
+        state.engine_effective_max_fps,
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!(
+            "{}:",
+            state.catalog.t("settings.performance.effective_max_fps")
+        ));
+        ui.monospace(effective_line);
+    });
     ui.add(
         egui::Slider::new(&mut state.settings.occlusion_fps, 1..=120)
             .text(state.catalog.t("settings.performance.occlusion_fps")),
@@ -274,6 +446,12 @@ fn show_performance(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
         state.catalog.t("settings.performance.pause_on_lock"),
     );
 
+    show_blacklist_section(ui, state);
+    ui.add_space(6.0);
+    show_hotkeys_section(ui, state, palette);
+}
+
+fn show_blacklist_section(ui: &mut egui::Ui, state: &mut UiState) {
     ui.separator();
     ui.label(state.catalog.t("settings.performance.blacklist"));
     ui.horizontal(|ui| {
@@ -301,8 +479,6 @@ fn show_performance(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
     if let Some(idx) = remove_idx {
         state.settings.process_blacklist.remove(idx);
     }
-    ui.add_space(6.0);
-    show_hotkeys_section(ui, state, palette);
 }
 
 fn show_hotkey_row(
@@ -332,7 +508,10 @@ fn show_hotkey_row(
 
 fn show_hotkeys_section(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
     ui.separator();
-    ui.strong(state.catalog.t("settings.hotkeys.title"));
+    ui.colored_label(
+        palette.text_primary,
+        egui::RichText::new(state.catalog.t("settings.hotkeys.title")).strong(),
+    );
     ui.checkbox(
         &mut state.settings.hotkeys_enabled,
         state.catalog.t("settings.hotkeys.enable"),
@@ -403,7 +582,59 @@ fn show_hotkeys_section(ui: &mut egui::Ui, state: &mut UiState, palette: Palette
     );
 }
 
-fn show_graphics(ui: &mut egui::Ui, state: &mut UiState) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphicsRuntimeSummary {
+    pub adapter_name: String,
+    pub ui_renderer: String,
+    pub engine_renderer: String,
+    pub video_backend: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GraphicsRuntimeInput<'a> {
+    pub ui_adapter: &'a str,
+    pub ui_renderer: &'a str,
+    pub engine_online: bool,
+    pub engine_adapter: Option<&'a str>,
+    pub engine_renderer: Option<&'a str>,
+    pub engine_video_backend: Option<&'a str>,
+    pub cached_adapter: Option<&'a str>,
+    pub offline_label: &'a str,
+}
+
+/// Formats separated live adapter, UI renderer, Engine renderer, and video backend fields.
+pub fn format_graphics_runtime_summary(input: GraphicsRuntimeInput<'_>) -> GraphicsRuntimeSummary {
+    fn pick_nonempty(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|v| !v.is_empty())
+    }
+    let adapter_name = pick_nonempty(input.engine_adapter)
+        .or_else(|| pick_nonempty(Some(input.ui_adapter)))
+        .or_else(|| pick_nonempty(input.cached_adapter))
+        .unwrap_or("unknown")
+        .to_string();
+    let ui_renderer = pick_nonempty(Some(input.ui_renderer))
+        .unwrap_or("unknown")
+        .to_string();
+    let engine_renderer = if !input.engine_online {
+        input.offline_label.to_string()
+    } else {
+        pick_nonempty(input.engine_renderer)
+            .unwrap_or("idle")
+            .to_string()
+    };
+    let video_backend = input
+        .engine_online
+        .then(|| pick_nonempty(input.engine_video_backend).map(str::to_string))
+        .flatten();
+    GraphicsRuntimeSummary {
+        adapter_name,
+        ui_renderer,
+        engine_renderer,
+        video_backend,
+    }
+}
+
+fn show_graphics(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
     ui.heading(state.catalog.t("nav.graphics"));
     egui::ComboBox::from_label(state.catalog.t("settings.graphics.renderer"))
         .selected_text(renderer_label(&state.catalog, state.settings.renderer))
@@ -418,15 +649,59 @@ fn show_graphics(ui: &mut egui::Ui, state: &mut UiState) {
                 ui.selectable_value(&mut state.settings.renderer, r, label);
             }
         });
+    if state.settings.renderer != state.config.graphics.renderer {
+        ui.colored_label(
+            palette.warning,
+            egui::RichText::new(state.catalog.t("settings.graphics.unsaved_renderer_hint"))
+                .size(11.0),
+        );
+    }
     ui.label(state.catalog.t("settings.graphics.gpu_preference"));
     ui.text_edit_singleline(&mut state.settings.gpu_preference);
-    if let Some(ref probe) = state.config.graphics.cached_probe {
-        ui.separator();
+    ui.add_space(4.0);
+    ui.colored_label(
+        palette.text_muted,
+        egui::RichText::new(state.catalog.t("settings.graphics.engine_dx11_note")).size(11.0),
+    );
+    ui.colored_label(
+        palette.text_muted,
+        egui::RichText::new(state.catalog.t("settings.graphics.restart_ui_note")).size(11.0),
+    );
+    ui.separator();
+    let summary = format_graphics_runtime_summary(GraphicsRuntimeInput {
+        ui_adapter: &state.ui_adapter_name,
+        ui_renderer: &state.ui_renderer_backend,
+        engine_online: state.daemon_connected,
+        engine_adapter: state.engine_adapter_name.as_deref(),
+        engine_renderer: state.engine_renderer_backend.as_deref(),
+        engine_video_backend: state.engine_active_backend.as_deref(),
+        cached_adapter: state
+            .config
+            .graphics
+            .cached_probe
+            .as_ref()
+            .map(|p| p.adapter_name.as_str()),
+        offline_label: state.catalog.t("diagnostics.offline"),
+    });
+    ui.monospace(format!(
+        "{}: {}",
+        state.catalog.t("settings.graphics.active_adapter"),
+        summary.adapter_name
+    ));
+    ui.monospace(format!(
+        "{}: {}",
+        state.catalog.t("settings.graphics.ui_renderer"),
+        summary.ui_renderer
+    ));
+    ui.monospace(format!(
+        "{}: {}",
+        state.catalog.t("settings.graphics.engine_renderer"),
+        summary.engine_renderer
+    ));
+    if let Some(video) = summary.video_backend {
         ui.monospace(format!(
-            "{}: {} ({})",
-            state.catalog.t("settings.graphics.active_adapter"),
-            probe.adapter_name,
-            probe.resolved_backend
+            "{}: {video}",
+            state.catalog.t("settings.graphics.video_backend")
         ));
     }
 }
@@ -443,5 +718,96 @@ mod tests {
         let truncated = truncate_chip_label(long, 28);
         assert_eq!(truncated.chars().count(), 28);
         assert!(truncated.ends_with("..."));
+    }
+
+    #[test]
+    fn graphics_runtime_summary_separates_ui_engine_and_video_backend() {
+        let live_vulkan = format_graphics_runtime_summary(GraphicsRuntimeInput {
+            ui_adapter: "NVIDIA GeForce RTX 3060",
+            ui_renderer: "vulkan",
+            engine_online: true,
+            engine_adapter: Some("NVIDIA GeForce RTX 3060"),
+            engine_renderer: Some("vulkan"),
+            engine_video_backend: Some("ffmpeg-pipe (d3d11va)"),
+            cached_adapter: Some("Stale Adapter"),
+            offline_label: "Offline",
+        });
+        assert_eq!(live_vulkan.adapter_name, "NVIDIA GeForce RTX 3060");
+        assert_eq!(live_vulkan.ui_renderer, "vulkan");
+        assert_eq!(live_vulkan.engine_renderer, "vulkan");
+        assert_eq!(
+            live_vulkan.video_backend.as_deref(),
+            Some("ffmpeg-pipe (d3d11va)")
+        );
+
+        let native_d3d11 = format_graphics_runtime_summary(GraphicsRuntimeInput {
+            ui_adapter: "NVIDIA GeForce RTX 3060",
+            ui_renderer: "dx12",
+            engine_online: true,
+            engine_adapter: Some("NVIDIA GeForce RTX 3060"),
+            engine_renderer: Some("d3d11"),
+            engine_video_backend: Some("mf-d3d11-zerocopy"),
+            cached_adapter: None,
+            offline_label: "Offline",
+        });
+        assert_eq!(native_d3d11.ui_renderer, "dx12");
+        assert_eq!(native_d3d11.engine_renderer, "d3d11");
+        assert_eq!(
+            native_d3d11.video_backend.as_deref(),
+            Some("mf-d3d11-zerocopy")
+        );
+
+        let offline = format_graphics_runtime_summary(GraphicsRuntimeInput {
+            ui_adapter: "",
+            ui_renderer: "",
+            engine_online: false,
+            engine_adapter: None,
+            engine_renderer: Some("vulkan"),
+            engine_video_backend: Some("ffmpeg-pipe (sw)"),
+            cached_adapter: Some("NVIDIA GeForce RTX 3060"),
+            offline_label: "Offline",
+        });
+        assert_eq!(offline.adapter_name, "NVIDIA GeForce RTX 3060");
+        assert_eq!(offline.ui_renderer, "unknown");
+        assert_eq!(offline.engine_renderer, "Offline");
+        assert!(offline.video_backend.is_none());
+    }
+
+    #[test]
+    fn formats_effective_max_fps_line_for_video_manual_and_unlimited() {
+        let en = Catalog::load_default(vela_core::config::Language::En).unwrap();
+        let vi = Catalog::load_default(vela_core::config::Language::Vi).unwrap();
+        assert_eq!(
+            format_effective_max_fps_line(&en, false, true, 60, Some(100.0), Some(120)),
+            "120 (video 100 fps + 20)"
+        );
+        assert_eq!(
+            format_effective_max_fps_line(&en, false, true, 60, Some(29.97), None),
+            "50 (video 29.97 fps + 20)"
+        );
+        assert_eq!(
+            format_effective_max_fps_line(&en, false, false, 60, Some(100.0), Some(60)),
+            "60 (manual)"
+        );
+        for line in [
+            format_effective_max_fps_line(&en, true, true, 60, Some(100.0), None),
+            format_effective_max_fps_line(&en, false, true, 0, None, None),
+            format_effective_max_fps_line(&en, false, true, 0, None, Some(0)),
+        ] {
+            assert_eq!(line, "Unlimited (source / V-Sync)");
+            assert!(!line.contains("0 FPS"));
+        }
+        assert_eq!(
+            format_effective_max_fps_line(&vi, true, true, 60, Some(100.0), None),
+            "Không giới hạn (theo nguồn / V-Sync)"
+        );
+        assert_eq!(
+            format_effective_max_fps_line(&en, false, true, 60, Some(100.0), Some(30)),
+            "30 (manual)"
+        );
+        assert_eq!(
+            format_effective_max_fps_line(&en, false, false, 60, Some(100.0), Some(30)),
+            "30 (manual)"
+        );
     }
 }

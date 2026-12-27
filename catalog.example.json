@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "items": [
+    {
+      "id": "rain-city-1080p",
+      "title_en": "Rain City (1080p)",
+      "title_vi": "Phố mưa (1080p)",
+      "kind": "video",
+      "resolution": "1920x1080",
+      "fps": 60,
+      "duration_sec": 18.0,
+      "has_audio": false,
+      "size_bytes": 24117248,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "download_url": "https://github.com/OWNER/REPO/releases/download/catalog-v1/rain-city-1080p.mp4",
+      "preview_url": "https://github.com/OWNER/REPO/releases/download/catalog-v1/rain-city-1080p.jpg",
+      "preview_video_url": null,
+      "preview_video_bytes": null,
+      "tags": ["rain", "city", "night"],
+      "license": "CC0-1.0"
+    }
+  ]
+}

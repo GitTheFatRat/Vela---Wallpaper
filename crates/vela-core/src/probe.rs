@@ -73,6 +73,16 @@ pub struct ProbeSelection {
     pub fallback_reason: Option<String>,
 }
 
+/// Maps a configured `RendererBackend` to the corresponding `wgpu::Backends` bitmask.
+pub fn renderer_to_wgpu_backends(renderer: RendererBackend) -> wgpu::Backends {
+    match renderer {
+        RendererBackend::Auto => wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL,
+        RendererBackend::Dx12 => wgpu::Backends::DX12,
+        RendererBackend::Vulkan => wgpu::Backends::VULKAN,
+        RendererBackend::Gl => wgpu::Backends::GL,
+    }
+}
+
 /// Enumerates adapters via `wgpu`.
 ///
 /// `wgpu` 31 exposes DX12, Vulkan, GL, Metal, and WebGPU; there is no native DX11 backend.
@@ -508,6 +518,26 @@ mod tests {
         assert_eq!(
             fallback_backends_after("unknown"),
             vec!["dx12", "vulkan", "gl", "dx12_warp"]
+        );
+    }
+
+    #[test]
+    fn renderer_to_wgpu_backends_maps_all_variants() {
+        assert_eq!(
+            renderer_to_wgpu_backends(RendererBackend::Auto),
+            wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL
+        );
+        assert_eq!(
+            renderer_to_wgpu_backends(RendererBackend::Dx12),
+            wgpu::Backends::DX12
+        );
+        assert_eq!(
+            renderer_to_wgpu_backends(RendererBackend::Vulkan),
+            wgpu::Backends::VULKAN
+        );
+        assert_eq!(
+            renderer_to_wgpu_backends(RendererBackend::Gl),
+            wgpu::Backends::GL
         );
     }
 }

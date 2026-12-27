@@ -12,6 +12,7 @@ pub mod shell_win32;
 pub mod system_guard;
 pub mod taskbar;
 pub mod taskbar_accent;
+pub mod taskbar_layout;
 pub mod tray;
 #[allow(dead_code)]
 pub mod wallpaper;

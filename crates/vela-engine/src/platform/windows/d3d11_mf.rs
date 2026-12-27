@@ -1746,6 +1746,10 @@ impl D3d11WallpaperHost {
         self.decoder.as_ref().and_then(|d| d.last_pts_hns)
     }
 
+    pub fn video_fps(&self) -> Option<u32> {
+        self.decoder.as_ref().map(|d| d.fps)
+    }
+
     pub fn set_video_last_pts(&mut self, pts_hns: i64) {
         if let Some(ref mut dec) = self.decoder {
             dec.last_pts_hns = Some(pts_hns);
