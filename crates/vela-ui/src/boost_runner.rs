@@ -902,10 +902,14 @@ fn commit_boost_output(
 ) -> Result<PathBuf, String> {
     let final_out =
         build_boost_cache_output_path(boost_root, source, output_res, scale_direction, target_fps);
-    let _ = fs::remove_file(&final_out);
-    if let Err(err) = fs::rename(temp_out, &final_out) {
-        fs::copy(temp_out, &final_out)
-            .map_err(|copy_err| format!("move failed ({err}); copy failed ({copy_err})"))?;
+    if fs::rename(temp_out, &final_out).is_err() {
+        let staging = final_out.with_extension("part.mp4");
+        fs::copy(temp_out, &staging)
+            .map_err(|copy_err| format!("staged copy failed ({copy_err})"))?;
+        fs::rename(&staging, &final_out).map_err(|rename_err| {
+            let _ = fs::remove_file(&staging);
+            format!("commit rename failed ({rename_err})")
+        })?;
     }
     Ok(final_out)
 }
@@ -1580,6 +1584,36 @@ mod tests {
             username_hint: None,
         };
         assert!(resolve_esrgan_tool(&req, 2).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn round2_commit_boost_output_preserves_existing_file_on_missing_temp() {
+        let root =
+            std::env::temp_dir().join(format!("vela_boost_commit_r2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("demo.mp4");
+        fs::write(&src, b"src").unwrap();
+        let final_out = build_boost_cache_output_path(
+            &root,
+            &src,
+            BoostOutputResolution::Fhd1080p,
+            ScaleDirection::Downscale,
+            None,
+        );
+        fs::write(&final_out, b"good-old-cache").unwrap();
+        let missing_tmp = root.join("missing.mp4");
+        assert!(commit_boost_output(
+            &missing_tmp,
+            &root,
+            &src,
+            BoostOutputResolution::Fhd1080p,
+            ScaleDirection::Downscale,
+            None,
+        )
+        .is_err());
+        assert_eq!(fs::read(&final_out).unwrap(), b"good-old-cache");
         let _ = fs::remove_dir_all(&root);
     }
 }

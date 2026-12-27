@@ -52,9 +52,7 @@ use crate::platform::desktop::{
 };
 use crate::platform::windows::audio::{AudioPlaybackGuard, AudioSharedState};
 use crate::platform::windows::d3d11_mf::{query_adapter_vram_mb, D3d11WallpaperHost, MfError};
-use crate::platform::windows::desktop_drawer::{
-    destroy_desktop_drawer, sync_desktop_drawer_config,
-};
+use crate::platform::windows::desktop_drawer::sync_desktop_drawer_config;
 use crate::platform::windows::pipe::{NamedPipeHandle, SingleInstanceGuard};
 use crate::platform::windows::power::query_power_status;
 use crate::platform::windows::priority::set_below_normal_priority;
@@ -2335,8 +2333,6 @@ impl DaemonApp {
         self.detach_desktop();
         #[cfg(windows)]
         restore_all_taskbars();
-        #[cfg(windows)]
-        destroy_desktop_drawer();
         self.taskbar_watcher = None;
         // winit 0.30.13 calls `wait_for_messages_impl` right after `about_to_wait` without
         // checking `exit_code()`; switching to `Poll` prevents blocking forever in `Wait`.

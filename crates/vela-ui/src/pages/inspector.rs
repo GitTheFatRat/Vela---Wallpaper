@@ -12,7 +12,14 @@ use vela_core::upscale::{
 use crate::pages::library::draw_preview_box;
 use crate::pages::settings::fit_mode_label;
 use crate::state::{NavPage, UiState};
-use crate::theme::{Palette, RADIUS_CARD, RADIUS_CONTROL};
+use crate::theme::{
+    apply_primary_button_visuals, glass_card_frame, segmented_pill_frame, GlassTokens, Palette,
+    RADIUS_CONTROL,
+};
+
+fn is_editing_active_entry(state: &UiState) -> bool {
+    state.selected_entry_id.is_some() && state.selected_entry_id == state.active_entry_id
+}
 
 fn labeled_slider(
     ui: &mut egui::Ui,
@@ -29,10 +36,10 @@ fn labeled_slider(
         });
     });
     let prev_slider_w = ui.spacing().slider_width;
-    ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(120.0);
+    ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(110.0);
     let resp = ui.add(egui::Slider::new(value, range).show_value(false));
     ui.spacing_mut().slider_width = prev_slider_w;
-    ui.add_space(6.0);
+    ui.add_space(5.0);
     let commit = resp.drag_stopped() || (resp.changed() && !resp.dragged());
     (resp.changed(), commit)
 }
@@ -96,7 +103,7 @@ pub fn speed_overdecode_warning(
     (decoded > max_fps).then_some((decoded, max_fps))
 }
 
-fn show_sliders_and_fit(
+fn show_playback_controls(
     ui: &mut egui::Ui,
     state: &mut UiState,
     entry: &LibraryEntry,
@@ -116,13 +123,13 @@ fn show_sliders_and_fit(
         palette,
     );
     changed |= vc;
-    if vs && state.selected_entry_id == state.active_entry_id {
+    if vs && is_editing_active_entry(state) {
         state.commit_inspector();
         state.notify_engine_active_config_changed();
     }
     ui.colored_label(
         palette.text_muted,
-        egui::RichText::new(state.catalog.t("library.volume_unavailable")).size(11.0),
+        egui::RichText::new(state.catalog.t("library.volume_unavailable")).size(10.5),
     );
     ui.add_space(4.0);
 
@@ -142,7 +149,7 @@ fn show_sliders_and_fit(
         state.config.performance.unlimited_fps,
         state.config.performance.max_fps,
         state.config.performance.match_video_fps,
-        (entry.kind == vela_core::package::PackageKind::Video && entry.default_fps > 0)
+        (entry.kind == PackageKind::Video && entry.default_fps > 0)
             .then_some(f64::from(entry.default_fps)),
     );
     if let Some((decoded, cap)) = effective_cap.and_then(|cap| {
@@ -154,63 +161,67 @@ fn show_sliders_and_fit(
                 "library.speed_overdecode_hint",
                 &[("decoded", &decoded.to_string()), ("cap", &cap.to_string())],
             ))
-            .size(11.0),
+            .size(10.5),
         );
         ui.add_space(4.0);
     }
+    (changed, live_changed, force_ipc)
+}
 
-    let bright_str = format!("{:+.2}", state.inspector.brightness);
-    let (bc, bs) = labeled_slider(
-        ui,
-        state.catalog.t("library.brightness"),
-        &mut state.inspector.brightness,
-        -0.5..=0.5,
-        bright_str,
-        palette,
-    );
-    changed |= bc;
-    live_changed |= bc || bs;
-    force_ipc |= bs;
+fn show_color_controls(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    palette: Palette,
+) -> (bool, bool, bool) {
+    let mut changed = false;
+    let mut live_changed = false;
+    let mut force_ipc = false;
 
-    let contrast_str = format!("{:.2}", state.inspector.contrast);
-    let (cc, cs) = labeled_slider(
-        ui,
-        state.catalog.t("library.contrast"),
-        &mut state.inspector.contrast,
-        0.5..=1.5,
-        contrast_str,
-        palette,
-    );
-    changed |= cc;
-    live_changed |= cc || cs;
-    force_ipc |= cs;
+    let sliders = [
+        (
+            "library.brightness",
+            &mut state.inspector.brightness,
+            -0.5..=0.5,
+            true,
+        ),
+        (
+            "library.contrast",
+            &mut state.inspector.contrast,
+            0.5..=1.5,
+            false,
+        ),
+        (
+            "library.saturation",
+            &mut state.inspector.saturation,
+            0.0..=2.0,
+            false,
+        ),
+        (
+            "library.sharpness",
+            &mut state.inspector.sharpness,
+            0.0..=1.0,
+            false,
+        ),
+    ];
+    for (key, val, range, signed) in sliders {
+        let formatted = if signed {
+            format!("{:+.2}", *val)
+        } else {
+            format!("{:.2}", *val)
+        };
+        let (c, s) = labeled_slider(ui, state.catalog.t(key), val, range, formatted, palette);
+        changed |= c;
+        live_changed |= c || s;
+        force_ipc |= s;
+    }
+    (changed, live_changed, force_ipc)
+}
 
-    let sat_str = format!("{:.2}", state.inspector.saturation);
-    let (satc, sats) = labeled_slider(
-        ui,
-        state.catalog.t("library.saturation"),
-        &mut state.inspector.saturation,
-        0.0..=2.0,
-        sat_str,
-        palette,
-    );
-    changed |= satc;
-    live_changed |= satc || sats;
-    force_ipc |= sats;
-
-    let sharp_str = format!("{:.2}", state.inspector.sharpness);
-    let (shc, shs) = labeled_slider(
-        ui,
-        state.catalog.t("library.sharpness"),
-        &mut state.inspector.sharpness,
-        0.0..=1.0,
-        sharp_str,
-        palette,
-    );
-    changed |= shc;
-    live_changed |= shc || shs;
-    force_ipc |= shs;
-
+fn show_fit_mode_control(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    palette: Palette,
+) -> (bool, bool, bool) {
     ui.colored_label(
         palette.text_secondary,
         state.catalog.t("settings.display.fit_mode"),
@@ -230,32 +241,24 @@ fn show_sliders_and_fit(
                 ui.selectable_value(&mut state.inspector.fit_mode, mode, label);
             }
         });
-    if state.inspector.fit_mode != prev_fit {
-        changed = true;
-        live_changed = true;
-        force_ipc = true;
-    }
-    (changed, live_changed, force_ipc)
+    let diff = state.inspector.fit_mode != prev_fit;
+    (diff, diff, diff)
 }
 
 fn show_optimize_section(
     ui: &mut egui::Ui,
     state: &mut UiState,
     entry: &LibraryEntry,
-    palette: Palette,
+    glass: &GlassTokens,
 ) {
     if entry.kind != PackageKind::Video {
         return;
     }
-    let frame = egui::Frame::NONE
-        .fill(palette.sidebar_bg)
-        .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(RADIUS_CARD))
-        .inner_margin(10.0);
-    frame.show(ui, |ui| {
+    let palette = glass.palette;
+    glass_card_frame(glass).inner_margin(10.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.colored_label(
-            palette.text_secondary,
+            palette.text_primary,
             egui::RichText::new(state.catalog.t("library.optimize_title")).strong(),
         );
         ui.add_space(4.0);
@@ -275,20 +278,20 @@ fn show_optimize_section(
         } else {
             state.catalog.t("library.optimize_create")
         };
-        let clicked = ui
+        if ui
             .add_enabled(
                 ffmpeg_ready && !state.optimize_running,
                 egui::Button::new(label),
             )
-            .clicked();
-        if clicked {
+            .clicked()
+        {
             state.start_optimize_copy();
         }
         if !ffmpeg_ready {
             ui.add_space(4.0);
             ui.colored_label(
                 palette.text_muted,
-                egui::RichText::new(state.catalog.t("library.optimize_requires_ffmpeg")).size(11.0),
+                egui::RichText::new(state.catalog.t("library.optimize_requires_ffmpeg")).size(10.5),
             );
             ui.add_space(2.0);
             if ui
@@ -344,7 +347,7 @@ fn show_upscale_progress(ui: &mut egui::Ui, state: &mut UiState, palette: Palett
             Some(ref s) => format!("{label} · {s}"),
             None => label,
         };
-        ui.colored_label(palette.text_secondary, egui::RichText::new(full).size(11.0));
+        ui.colored_label(palette.text_secondary, egui::RichText::new(full).size(10.5));
     });
     ui.add_space(4.0);
     ui.add(egui::ProgressBar::new(fraction).desired_width(ui.available_width()));
@@ -354,41 +357,88 @@ fn show_upscale_progress(ui: &mut egui::Ui, state: &mut UiState, palette: Palett
     }
 }
 
+fn short_scale_label(target: UpscaleTarget, catalog: &vela_core::i18n::Catalog) -> &str {
+    match target {
+        UpscaleTarget::Off => catalog.t("upscale.original_short"),
+        UpscaleTarget::Hd720p => "720p",
+        UpscaleTarget::Fhd1080p => "1080p",
+        UpscaleTarget::Qhd2K => "2K",
+        UpscaleTarget::Uhd4K => "4K",
+    }
+}
+
+fn show_resolution_pills(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    entry: &LibraryEntry,
+    glass: &GlassTokens,
+    busy: bool,
+) {
+    let palette = glass.palette;
+    let source_dims = entry.width.zip(entry.height);
+    let source_badge = state.catalog.t("upscale.source_badge").to_string();
+    ui.colored_label(palette.text_muted, state.catalog.t("upscale.resolution"));
+    ui.add_enabled_ui(!busy, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for target in UpscaleTarget::ALL {
+                let is_same = source_dims.is_some_and(|(w, h)| {
+                    matches!(
+                        plan_scale_dimensions(w, h, target),
+                        Ok(Some(d)) if d.direction == ScaleDirection::Same
+                    )
+                });
+                let selected = state.upscale_target == target;
+                let text = short_scale_label(target, &state.catalog);
+                let fg = if selected {
+                    palette.accent_text
+                } else if is_same {
+                    palette.text_muted
+                } else {
+                    palette.text_secondary
+                };
+                let resp = segmented_pill_frame(glass, selected)
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(text).color(fg).size(11.0))
+                                .selectable(false),
+                        );
+                    })
+                    .response;
+                let mut click_resp = ui.interact(
+                    resp.rect,
+                    egui::Id::unique(("vela_scale_pill", target.i18n_key())),
+                    if is_same {
+                        egui::Sense::hover()
+                    } else {
+                        egui::Sense::click()
+                    },
+                );
+                if is_same {
+                    click_resp = click_resp.on_hover_text(format!(
+                        "{} ({source_badge})",
+                        state.catalog.t(target.i18n_key())
+                    ));
+                }
+                if !is_same && click_resp.clicked() {
+                    state.upscale_target = target;
+                }
+            }
+        });
+    });
+}
+
 fn show_upscale_selectors(
     ui: &mut egui::Ui,
     state: &mut UiState,
     entry: &LibraryEntry,
     direction: Option<ScaleDirection>,
-    palette: Palette,
+    glass: &GlassTokens,
     busy: bool,
 ) {
-    let source_dims = entry.width.zip(entry.height);
-    let source_badge = state.catalog.t("upscale.source_badge");
-    ui.colored_label(palette.text_muted, state.catalog.t("upscale.resolution"));
-    ui.add_enabled_ui(!busy, |ui| {
-        egui::ComboBox::from_id_salt("vela_inspector_upscale_target")
-            .width(ui.available_width())
-            .selected_text(state.catalog.t(state.upscale_target.i18n_key()))
-            .show_ui(ui, |ui| {
-                for target in UpscaleTarget::ALL {
-                    let is_same = source_dims.is_some_and(|(w, h)| {
-                        matches!(
-                            plan_scale_dimensions(w, h, target),
-                            Ok(Some(d)) if d.direction == ScaleDirection::Same
-                        )
-                    });
-                    let base = state.catalog.t(target.i18n_key());
-                    let label = if is_same {
-                        format!("{base} ({source_badge})")
-                    } else {
-                        base.to_string()
-                    };
-                    ui.add_enabled_ui(!is_same, |ui| {
-                        ui.selectable_value(&mut state.upscale_target, target, label);
-                    });
-                }
-            });
-    });
+    let palette = glass.palette;
+    show_resolution_pills(ui, state, entry, glass, busy);
     if let Some(dir) = direction {
         let (key, color) = match dir {
             ScaleDirection::Upscale => ("upscale.mode_upscale", palette.accent),
@@ -396,7 +446,7 @@ fn show_upscale_selectors(
             ScaleDirection::Same => ("upscale.same_resolution_hint", palette.text_muted),
         };
         ui.add_space(4.0);
-        ui.colored_label(color, egui::RichText::new(state.catalog.t(key)).size(11.0));
+        ui.colored_label(color, egui::RichText::new(state.catalog.t(key)).size(10.5));
     }
     if direction != Some(ScaleDirection::Downscale) && state.upscale_target != UpscaleTarget::Off {
         ui.add_space(4.0);
@@ -423,78 +473,95 @@ fn show_upscale_selectors(
     );
 }
 
+fn show_upscale_actions(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    entry: &LibraryEntry,
+    is_downscale: bool,
+    is_noop: bool,
+    palette: Palette,
+) {
+    let tools_ready = if is_downscale {
+        state.is_ffmpeg_tools_ready()
+    } else {
+        state.is_upscale_tools_ready()
+    };
+    let btn_key = match (is_downscale, state.upscale_auto_apply) {
+        (true, true) => "upscale.start_downscale",
+        (true, false) => "upscale.start_downscale_only",
+        (false, true) => "upscale.start",
+        (false, false) => "upscale.start_only",
+    };
+    if ui
+        .add_enabled(
+            !is_noop && tools_ready && !entry.missing,
+            egui::Button::new(state.catalog.t(btn_key)),
+        )
+        .clicked()
+    {
+        state.start_video_upscale();
+    }
+    if !is_noop && !tools_ready {
+        let req_key = if is_downscale {
+            "upscale.requires_ffmpeg"
+        } else {
+            "upscale.requires_tools"
+        };
+        ui.add_space(4.0);
+        ui.colored_label(
+            palette.text_muted,
+            egui::RichText::new(state.catalog.t(req_key)).size(10.5),
+        );
+    }
+    ui.add_space(4.0);
+    if ui
+        .small_button(state.catalog.t("library.open_addons_cache"))
+        .clicked()
+    {
+        state.page = NavPage::Addons;
+        state.refresh_addon_statuses();
+        state.refresh_cache_sizes();
+    }
+}
+
 fn show_upscale_section(
     ui: &mut egui::Ui,
     state: &mut UiState,
     entry: &LibraryEntry,
-    palette: Palette,
+    glass: &GlassTokens,
 ) {
     if entry.kind != PackageKind::Video {
         return;
     }
+    let palette = glass.palette;
     let direction = state.scale_direction_for_entry(entry);
     let is_downscale = direction == Some(ScaleDirection::Downscale);
     let is_noop =
         state.upscale_target == UpscaleTarget::Off || direction == Some(ScaleDirection::Same);
-    let frame = egui::Frame::NONE
-        .fill(palette.sidebar_bg)
-        .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(RADIUS_CARD))
-        .inner_margin(10.0);
-    frame.show(ui, |ui| {
+
+    glass_card_frame(glass).inner_margin(10.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.colored_label(
-            palette.text_secondary,
-            egui::RichText::new(state.catalog.t("upscale.title")).strong(),
-        );
+        ui.horizontal(|ui| {
+            ui.colored_label(
+                palette.text_primary,
+                egui::RichText::new(state.catalog.t("upscale.title")).strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.colored_label(
+                    palette.text_muted,
+                    egui::RichText::new(format!("{}fps", entry.default_fps))
+                        .font(egui::FontId::monospace(10.5)),
+                );
+            });
+        });
         ui.add_space(4.0);
         let busy = state.is_upscale_worker_busy();
-        show_upscale_selectors(ui, state, entry, direction, palette, busy);
+        show_upscale_selectors(ui, state, entry, direction, glass, busy);
         ui.add_space(6.0);
         if busy {
             show_upscale_progress(ui, state, palette);
-            return;
-        }
-        let tools_ready = if is_downscale {
-            state.is_ffmpeg_tools_ready()
         } else {
-            state.is_upscale_tools_ready()
-        };
-        let btn_key = match (is_downscale, state.upscale_auto_apply) {
-            (true, true) => "upscale.start_downscale",
-            (true, false) => "upscale.start_downscale_only",
-            (false, true) => "upscale.start",
-            (false, false) => "upscale.start_only",
-        };
-        if ui
-            .add_enabled(
-                !is_noop && tools_ready && !entry.missing,
-                egui::Button::new(state.catalog.t(btn_key)),
-            )
-            .clicked()
-        {
-            state.start_video_upscale();
-        }
-        if !is_noop && !tools_ready {
-            let req_key = if is_downscale {
-                "upscale.requires_ffmpeg"
-            } else {
-                "upscale.requires_tools"
-            };
-            ui.add_space(4.0);
-            ui.colored_label(
-                palette.text_muted,
-                egui::RichText::new(state.catalog.t(req_key)).size(11.0),
-            );
-            ui.add_space(2.0);
-            if ui
-                .small_button(state.catalog.t("library.open_addons_cache"))
-                .clicked()
-            {
-                state.page = NavPage::Addons;
-                state.refresh_addon_statuses();
-                state.refresh_cache_sizes();
-            }
+            show_upscale_actions(ui, state, entry, is_downscale, is_noop, palette);
         }
     });
 }
@@ -508,15 +575,7 @@ fn show_action_buttons(
     let full_w = ui.available_width();
     let apply_clicked = ui
         .scope(|ui| {
-            let visuals = ui.visuals_mut();
-            visuals.widgets.inactive.weak_bg_fill = palette.accent;
-            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.accent);
-            visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.accent_text);
-            visuals.widgets.hovered.weak_bg_fill = palette.accent_hover;
-            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.accent_hover);
-            visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.accent_text);
-            visuals.widgets.active.weak_bg_fill = palette.accent_hover;
-            visuals.widgets.active.fg_stroke = Stroke::new(1.0, palette.accent_text);
+            apply_primary_button_visuals(ui.visuals_mut(), palette);
             ui.add_sized(
                 [full_w, 30.0],
                 egui::Button::new(
@@ -587,35 +646,68 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
         return;
     };
 
-    let palette = Palette::for_mode(state.theme);
+    let glass = GlassTokens::from_config(
+        state.theme,
+        state.effective_ui_config(),
+        state.backdrop.texture().is_some(),
+    );
+    let palette = glass.palette;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let preview_w = ui.available_width().max(160.0);
-            let _ = draw_preview_box(ui, state, &entry_snapshot, preview_w, palette);
+            let mut changed = false;
+            glass_card_frame(&glass).inner_margin(10.0).show(ui, |ui| {
+                let preview_w = ui.available_width().max(150.0);
+                let _ = draw_preview_box(ui, state, &entry_snapshot, preview_w, palette);
+                ui.add_space(8.0);
+                changed |= show_metadata_fields(ui, state, palette);
+                ui.add_space(8.0);
+                show_action_buttons(ui, state, &selected_id, palette);
+            });
             ui.add_space(10.0);
-
-            let mut changed = show_metadata_fields(ui, state, palette);
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-            let (slider_changed, live_changed, force_ipc) =
-                show_sliders_and_fit(ui, state, &entry_snapshot, palette);
-            if slider_changed {
-                changed = true;
-            }
+            show_upscale_section(ui, state, &entry_snapshot, &glass);
+            ui.add_space(10.0);
+            let mut live_changed = false;
+            let mut force_ipc = false;
+            glass_card_frame(&glass).inner_margin(10.0).show(ui, |ui| {
+                let (c1, l1, f1) = show_playback_controls(ui, state, &entry_snapshot, palette);
+                let (c2, l2, f2) = show_color_controls(ui, state, palette);
+                let (c3, l3, f3) = show_fit_mode_control(ui, state, palette);
+                changed |= c1 || c2 || c3;
+                live_changed |= l1 || l2 || l3;
+                force_ipc |= f1 || f2 || f3;
+            });
             if changed {
                 state.commit_inspector();
             }
-            if live_changed && state.selected_entry_id == state.active_entry_id {
+            if live_changed && is_editing_active_entry(state) {
                 state.send_live_playback_params(force_ipc);
             }
-
             ui.add_space(10.0);
-            show_action_buttons(ui, state, &selected_id, palette);
-            ui.add_space(10.0);
-            show_optimize_section(ui, state, &entry_snapshot, palette);
-            ui.add_space(10.0);
-            show_upscale_section(ui, state, &entry_snapshot, palette);
+            show_optimize_section(ui, state, &entry_snapshot, &glass);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round2_editing_active_entry_false_when_both_none() {
+        let dir = std::env::temp_dir().join(format!("vela_inspector_r2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = vela_core::paths::resolve_app_paths_with_config(&dir, &dir, true);
+        let mut state = UiState::new_with_paths(paths);
+        state.selected_entry_id = None;
+        state.active_entry_id = None;
+        assert!(!is_editing_active_entry(&state));
+
+        state.selected_entry_id = Some("a".to_string());
+        state.active_entry_id = Some("b".to_string());
+        assert!(!is_editing_active_entry(&state));
+
+        state.active_entry_id = Some("a".to_string());
+        assert!(is_editing_active_entry(&state));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -724,7 +724,7 @@ mod imp {
             handle_taskbar_created(hwnd);
             return 0;
         }
-        if crate::platform::windows::desktop_drawer::handle_drawer_wnd_message(msg) {
+        if crate::platform::windows::desktop_drawer::handle_drawer_wnd_message(msg, wparam) {
             let need_timer = crate::platform::windows::taskbar_accent::is_taskbar_effect_active()
                 || crate::platform::windows::desktop_drawer::is_edge_handle_timer_needed();
             if need_timer {
@@ -1193,5 +1193,44 @@ mod tests {
             }
             set_tray_language(Language::En);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn round4_drawer_hotkey_unregistered_when_disabled() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            vela_core::hotkeys::HOTKEY_DRAWER.to_string(),
+            "Ctrl+Alt+D".to_string(),
+        );
+        let mut unreg = Vec::new();
+        let mut reg = Vec::new();
+        let (mask_on, errs_on) = sync_hotkeys_with_ops(
+            &map,
+            |id| unreg.push(id),
+            |id, _| {
+                reg.push(id);
+                Ok(())
+            },
+        );
+        assert!(errs_on.is_empty());
+        assert_eq!(reg, vec![2004]);
+        assert_ne!(mask_on & (1 << 3), 0);
+
+        map.clear();
+        unreg.clear();
+        reg.clear();
+        let (mask_off, errs_off) = sync_hotkeys_with_ops(
+            &map,
+            |id| unreg.push(id),
+            |id, _| {
+                reg.push(id);
+                Ok(())
+            },
+        );
+        assert!(errs_off.is_empty());
+        assert!(unreg.contains(&2004));
+        assert!(reg.is_empty());
+        assert_eq!(mask_off & (1 << 3), 0);
     }
 }

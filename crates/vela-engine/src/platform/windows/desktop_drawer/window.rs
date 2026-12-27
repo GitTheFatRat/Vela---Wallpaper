@@ -27,7 +27,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -38,9 +40,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_HAND, LWA_ALPHA, MF_STRING, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, SW_SHOWNA,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_TIMER,
-    WNDCLASSW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
+    WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use super::items::{
@@ -72,6 +74,7 @@ const EN_CHANGE: u32 = 0x0300;
 const DWMWCP_ROUND: u32 = 2;
 const WHEEL_DELTA_BASE: i32 = 120;
 const EDGE_HOVER_MS: u32 = 200;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 pub const DRAWER_ICONS_READY_MSG: u32 = WM_APP + 60;
 pub const TIMER_EDGE_HOVER_ID: usize = 88;
@@ -137,6 +140,44 @@ struct DrawerPalette {
     placeholder_tile: COLORREF,
 }
 
+/// Returns `true` when config sync changed fields that require rescanning desktop items.
+pub(crate) fn should_rescan_on_sync(
+    prev_include_bin: bool,
+    next_include_bin: bool,
+    prev_lang: Language,
+    next_lang: Language,
+) -> bool {
+    prev_include_bin != next_include_bin || prev_lang != next_lang
+}
+
+/// Guards edge-hover auto-open against disabled drawer, hidden strip, fullscreen, or cursor drift.
+pub(crate) fn should_open_drawer_on_hover_timer(
+    enabled: bool,
+    edge_visible: bool,
+    fullscreen_active: bool,
+    monitor_maximized: bool,
+    cursor_inside: bool,
+) -> bool {
+    enabled && edge_visible && !fullscreen_active && !monitor_maximized && cursor_inside
+}
+
+/// Builds a safe `/select,"<path>"` argument for `explorer.exe`, stripping verbatim `\\?\` and `"`.
+pub(crate) fn format_explorer_select_arg(path: &Path) -> String {
+    let raw = path.display().to_string();
+    let no_verbatim = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let clean = no_verbatim.replace('"', "");
+    format!("/select,\"{clean}\"")
+}
+
+fn cancel_edge_hover_timer(edge_hwnd: HWND) {
+    HOVER_ARMED.store(false, Ordering::Release);
+    if !edge_hwnd.is_null() {
+        // SAFETY: Cancels pending hover timer on owned edge handle window (no-op if not set).
+        #[allow(unsafe_code)]
+        let _ = unsafe { KillTimer(edge_hwnd, TIMER_EDGE_HOVER_ID) };
+    }
+}
+
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
 }
@@ -144,22 +185,22 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 fn palette_for(theme: UiTheme) -> DrawerPalette {
     match theme {
         UiTheme::Dark => DrawerPalette {
-            bg: rgb(28, 30, 36),
-            header_bg: rgb(38, 41, 49),
-            card_hover: rgb(52, 57, 68),
-            border: rgb(66, 71, 84),
-            text: rgb(235, 238, 244),
-            handle: rgb(210, 218, 235),
-            placeholder_tile: rgb(58, 63, 76),
+            bg: rgb(0x14, 0x14, 0x16),
+            header_bg: rgb(0x1E, 0x1E, 0x22),
+            card_hover: rgb(0x25, 0x25, 0x2A),
+            border: rgb(0x2C, 0x2C, 0x32),
+            text: rgb(0xED, 0xED, 0xEF),
+            handle: rgb(0x6C, 0xA0, 0xFF),
+            placeholder_tile: rgb(0x2E, 0x2E, 0x36),
         },
         UiTheme::Light => DrawerPalette {
-            bg: rgb(245, 246, 250),
-            header_bg: rgb(255, 255, 255),
-            card_hover: rgb(228, 232, 242),
-            border: rgb(206, 212, 224),
-            text: rgb(28, 32, 42),
-            handle: rgb(60, 72, 92),
-            placeholder_tile: rgb(218, 224, 236),
+            bg: rgb(0xF5, 0xF5, 0xF7),
+            header_bg: rgb(0xFF, 0xFF, 0xFF),
+            card_hover: rgb(0xF0, 0xF0, 0xF3),
+            border: rgb(0xDF, 0xDF, 0xE4),
+            text: rgb(0x18, 0x18, 0x1B),
+            handle: rgb(0x2F, 0x63, 0xE0),
+            placeholder_tile: rgb(0xDD, 0xDD, 0xE3),
         },
     }
 }
@@ -580,13 +621,15 @@ fn update_header_controls(hwnd: HWND, width: i32, dpi: u32, lang: Language) {
             let _ = SendMessageW(btn, WM_SETFONT, font_handle as WPARAM, 1);
         }
     }
-    // Keep the HFONT alive for child controls; only delete the previous handle after swap.
-    let new_font = std::mem::ManuallyDrop::new(font).0 as usize;
-    let prev_font = HEADER_FONT.swap(new_font, Ordering::AcqRel);
-    if prev_font != 0 && prev_font != new_font {
-        // SAFETY: Deletes previous header font only after controls switched to `new_font`.
-        #[allow(unsafe_code)]
-        let _ = unsafe { DeleteObject(prev_font as *mut c_void) };
+    // Keep the HFONT alive for child controls; only swap/delete when CreateFontW succeeded.
+    if !font.0.is_null() {
+        let new_font = std::mem::ManuallyDrop::new(font).0 as usize;
+        let prev_font = HEADER_FONT.swap(new_font, Ordering::AcqRel);
+        if prev_font != 0 && prev_font != new_font {
+            // SAFETY: Deletes previous header font only after controls switched to `new_font`.
+            #[allow(unsafe_code)]
+            let _ = unsafe { DeleteObject(prev_font as *mut c_void) };
+        }
     }
     let _ = hwnd;
 }
@@ -625,21 +668,23 @@ fn start_async_item_scan() {
         #[allow(unsafe_code)]
         let _ = unsafe { InvalidateRect(drawer_hwnd as HWND, null(), 0) };
     }
-    thread::spawn(move || {
-        for (target, mtime, is_dir) in to_load {
-            if let Some(icon) = extract_item_icon_bgra(&target, is_dir) {
-                if let Ok(mut pending) = PENDING_ICONS.lock() {
-                    pending.push((gen, target, mtime, icon));
+    let _ = thread::Builder::new()
+        .name("vela-drawer-icons".to_string())
+        .spawn(move || {
+            for (target, mtime, is_dir) in to_load {
+                if let Some(icon) = extract_item_icon_bgra(&target, is_dir) {
+                    if let Ok(mut pending) = PENDING_ICONS.lock() {
+                        pending.push((gen, target, mtime, icon));
+                    }
                 }
             }
-        }
-        let hwnd = DRAWER_HWND.load(Ordering::Acquire);
-        if hwnd != 0 {
-            // SAFETY: Notifies tray thread to flush decoded BGRA icons onto the drawer canvas.
-            #[allow(unsafe_code)]
-            let _ = unsafe { PostMessageW(hwnd as HWND, DRAWER_ICONS_READY_MSG, 0, 0) };
-        }
-    });
+            let hwnd = DRAWER_HWND.load(Ordering::Acquire);
+            if hwnd != 0 {
+                // SAFETY: Notifies tray thread to flush decoded BGRA icons onto the drawer canvas.
+                #[allow(unsafe_code)]
+                let _ = unsafe { PostMessageW(hwnd as HWND, DRAWER_ICONS_READY_MSG, 0, 0) };
+            }
+        });
 }
 
 fn flush_pending_icons() {
@@ -679,6 +724,7 @@ pub fn refresh_edge_handle_visibility() {
     };
     let edge_hwnd = EDGE_HWND.load(Ordering::Acquire) as HWND;
     if !enabled || !show_handle {
+        cancel_edge_hover_timer(edge_hwnd);
         if !edge_hwnd.is_null() && EDGE_VISIBLE.swap(false, Ordering::AcqRel) {
             // SAFETY: Hides owned edge handle window when disabled.
             #[allow(unsafe_code)]
@@ -694,6 +740,7 @@ pub fn refresh_edge_handle_visibility() {
     let fullscreen = is_fullscreen_active();
     let monitor_max = maximized_monitors().contains(&hmon);
     if !should_show_edge_handle(enabled, show_handle, fullscreen, monitor_max) {
+        cancel_edge_hover_timer(edge_hwnd);
         if !edge_hwnd.is_null() && EDGE_VISIBLE.swap(false, Ordering::AcqRel) {
             // SAFETY: Completely hides edge handle while fullscreen/maximized app is active.
             #[allow(unsafe_code)]
@@ -804,32 +851,94 @@ pub fn toggle_drawer_on_thread() {
     }
 }
 
-/// Updates config state and asks the tray thread to sync edge handle + native desktop icons.
+/// Updates config state and asks the tray thread to sync edge handle, theme, and native icons.
 pub fn sync_desktop_drawer_config(cfg: &DesktopDrawerConfig, theme: UiTheme, lang: Language) {
     DRAWER_THEME.store(u8::from(theme == UiTheme::Light), Ordering::Release);
-    with_state(|rt| {
+    let need_rescan = with_state(|rt| {
+        let rescan = should_rescan_on_sync(
+            rt.cfg.include_recycle_bin,
+            cfg.include_recycle_bin,
+            rt.lang,
+            lang,
+        );
         rt.cfg = cfg.clone();
         rt.theme = theme;
         rt.lang = lang;
-    });
+        rescan
+    })
+    .unwrap_or(false);
     crate::platform::windows::desktop_icons::sync_native_desktop_icons(
         cfg.enabled && cfg.hide_native_icons,
     );
     let tray_hwnd = crate::platform::windows::tray::tray_window_handle();
     if tray_hwnd != 0 {
-        // SAFETY: Posts sync message onto tray thread so HWND create/hide stays thread-affine.
+        // SAFETY: Posts sync message onto tray thread so HWND updates stay thread-affine.
         #[allow(unsafe_code)]
-        let _ = unsafe { PostMessageW(tray_hwnd as HWND, TRAY_SYNC_DRAWER_MSG, 0, 0) };
+        let _ = unsafe {
+            PostMessageW(
+                tray_hwnd as HWND,
+                TRAY_SYNC_DRAWER_MSG,
+                usize::from(need_rescan),
+                0,
+            )
+        };
+    }
+}
+
+fn sync_visible_drawer_appearance() {
+    let hwnd = DRAWER_HWND.load(Ordering::Acquire) as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: Queries visibility of live tray-thread-owned drawer overlay.
+    #[allow(unsafe_code)]
+    let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+    if !visible {
+        return;
+    }
+    let Some((edge, theme, lang)) = with_state(|rt| (rt.cfg.edge, rt.theme, rt.lang)) else {
+        return;
+    };
+    let pt = POINT {
+        x: LAST_WORK_X.load(Ordering::Relaxed),
+        y: LAST_WORK_Y.load(Ordering::Relaxed),
+    };
+    let (work, dpi, _) = monitor_work_and_dpi(pt);
+    let rect = compute_drawer_window_rect(work, edge, dpi);
+    apply_rounded_and_theme(hwnd, rect.width, rect.height, dpi, theme);
+    update_header_controls(hwnd, rect.width, dpi, lang);
+    let edit = SEARCH_HWND.load(Ordering::Acquire) as HWND;
+    // SAFETY: Moves visible drawer to updated edge/DPI and repaints overlay + search control.
+    #[allow(unsafe_code)]
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            SWP_NOACTIVATE,
+        );
+        let _ = InvalidateRect(hwnd, null(), 0);
+        if !edit.is_null() {
+            let _ = InvalidateRect(edit, null(), 1);
+        }
     }
 }
 
 /// Handles drawer-specific messages routed from `tray_wndproc`.
-pub fn handle_drawer_wnd_message(msg: u32) -> bool {
+pub fn handle_drawer_wnd_message(msg: u32, wparam: WPARAM) -> bool {
     match msg {
         TRAY_SYNC_DRAWER_MSG => {
             let enabled = with_state(|rt| rt.cfg.enabled).unwrap_or(false);
             if !enabled {
                 hide_drawer_overlay();
+            } else {
+                sync_visible_drawer_appearance();
+                if wparam != 0 {
+                    start_async_item_scan();
+                }
             }
             refresh_edge_handle_visibility();
             true
@@ -848,16 +957,19 @@ pub fn on_taskbar_created() {
 }
 
 pub fn on_display_change() {
+    sync_visible_drawer_appearance();
     refresh_edge_handle_visibility();
 }
 
 /// Destroys drawer windows, unregisters classes, and restores native icons if hidden by Vela.
+/// Must be called on the owning Win32 tray thread so `DestroyWindow` and GDI cleanup stay valid.
 pub fn destroy_desktop_drawer() {
     crate::platform::windows::desktop_icons::restore_native_desktop_icons();
+    cancel_edge_hover_timer(EDGE_HWND.load(Ordering::Acquire) as HWND);
     for slot in [&SEARCH_HWND, &REFRESH_HWND, &DRAWER_HWND, &EDGE_HWND] {
         let h = slot.swap(0, Ordering::AcqRel);
         if h != 0 {
-            // SAFETY: Destroys caller-owned window handle on shutdown.
+            // SAFETY: Destroys caller-owned window handle on owning tray thread shutdown.
             #[allow(unsafe_code)]
             unsafe {
                 if IsWindow(h as HWND) != 0 {
@@ -866,7 +978,11 @@ pub fn destroy_desktop_drawer() {
             }
         }
     }
+    ORIG_EDIT_PROC.store(0, Ordering::Release);
     EDGE_VISIBLE.store(false, Ordering::Release);
+    if let Ok(mut pending) = PENDING_ICONS.lock() {
+        pending.clear();
+    }
     for slot in [&EDIT_BG_BRUSH_DARK, &EDIT_BG_BRUSH_LIGHT, &HEADER_FONT] {
         let obj = slot.swap(0, Ordering::AcqRel);
         if obj != 0 {
@@ -896,7 +1012,7 @@ fn launch_item(target: &str) {
 
 fn reveal_item_in_explorer(path: &Path) {
     let exe = utf16_null("explorer.exe");
-    let param = utf16_null(&format!("/select,\"{}\"", path.display()));
+    let param = utf16_null(&format_explorer_select_arg(path));
     // SAFETY: Opens Explorer highlighting `path` via documented `ShellExecuteW`.
     #[allow(unsafe_code)]
     let _ = unsafe { ShellExecuteW(null_mut(), null(), exe.as_ptr(), param.as_ptr(), null(), 1) };
@@ -952,6 +1068,9 @@ fn show_item_context_menu(hwnd: HWND, item: DrawerItem) {
         )
     };
     with_state(|rt| rt.menu_open = false);
+    // SAFETY: Completes popup menu focus cycle per Win32 docs.
+    #[allow(unsafe_code)]
+    let _ = unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
     match chosen as u32 {
         CTX_OPEN => {
             hide_drawer_overlay();
@@ -1098,9 +1217,10 @@ fn paint_single_tile(
 
 fn paint_drawer_tiles(hdc: HDC, layout: &GridLayout, dpi: u32, pal: DrawerPalette) {
     let font = make_font(dpi, 12, false);
-    // SAFETY: Creates temporary brushes released by `OwnedBrush`.
+    // SAFETY: Creates temporary solid brush released by `OwnedBrush`.
     #[allow(unsafe_code)]
     let hover_brush = OwnedBrush(unsafe { CreateSolidBrush(pal.card_hover) });
+    // SAFETY: Creates temporary solid brush released by `OwnedBrush`.
     #[allow(unsafe_code)]
     let tile_brush = OwnedBrush(unsafe { CreateSolidBrush(pal.placeholder_tile) });
     // SAFETY: Selects font and transparent background onto caller's memory DC; restores prior font.
@@ -1140,11 +1260,13 @@ fn paint_drawer_chrome(
     dpi: u32,
     pal: DrawerPalette,
 ) {
-    // SAFETY: Temporary solid brushes released by `OwnedBrush`.
+    // SAFETY: Temporary solid brush released by `OwnedBrush`.
     #[allow(unsafe_code)]
     let bg_brush = OwnedBrush(unsafe { CreateSolidBrush(pal.bg) });
+    // SAFETY: Temporary solid brush released by `OwnedBrush`.
     #[allow(unsafe_code)]
     let hdr_brush = OwnedBrush(unsafe { CreateSolidBrush(pal.header_bg) });
+    // SAFETY: Temporary solid brush released by `OwnedBrush`.
     #[allow(unsafe_code)]
     let border_brush = OwnedBrush(unsafe { CreateSolidBrush(pal.border) });
     let hdr_rc = RECT {
@@ -1176,9 +1298,10 @@ fn paint_drawer_window(hwnd: HWND) {
     let w = (rc.right - rc.left).max(1);
     let h = (rc.bottom - rc.top).max(1);
     let pal = palette_for(current_theme());
-    // SAFETY: Double-buffered GDI surface freed by `OwnedMemDc` and `OwnedBitmap`.
+    // SAFETY: Double-buffered GDI memory DC freed by `OwnedMemDc`.
     #[allow(unsafe_code)]
     let mem_dc = OwnedMemDc(unsafe { CreateCompatibleDC(hdc) });
+    // SAFETY: Double-buffered GDI bitmap freed by `OwnedBitmap`.
     #[allow(unsafe_code)]
     let bmp = OwnedBitmap(unsafe { CreateCompatibleBitmap(hdc, w, h) });
     if !mem_dc.0.is_null() && !bmp.0.is_null() {
@@ -1257,6 +1380,39 @@ unsafe extern "system" fn edit_subclass_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+fn handle_edge_hover_timer(hwnd: HWND) {
+    cancel_edge_hover_timer(hwnd);
+    let mut pt = POINT { x: 0, y: 0 };
+    let mut wr = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: Queries current cursor and owned edge window rect to confirm pointer remained inside.
+    #[allow(unsafe_code)]
+    let cursor_inside = unsafe {
+        GetCursorPos(&mut pt) != 0
+            && GetWindowRect(hwnd, &mut wr) != 0
+            && pt.x >= wr.left
+            && pt.x <= wr.right
+            && pt.y >= wr.top
+            && pt.y <= wr.bottom
+    };
+    let enabled = with_state(|rt| rt.cfg.enabled).unwrap_or(false);
+    let visible = EDGE_VISIBLE.load(Ordering::Acquire);
+    let (_, _, hmon) = monitor_work_and_dpi(pt);
+    if should_open_drawer_on_hover_timer(
+        enabled,
+        visible,
+        is_fullscreen_active(),
+        maximized_monitors().contains(&hmon),
+        cursor_inside,
+    ) {
+        show_drawer_overlay();
+    }
+}
+
 #[allow(unsafe_code)]
 unsafe extern "system" fn edge_wndproc(
     hwnd: HWND,
@@ -1302,35 +1458,32 @@ unsafe extern "system" fn edge_wndproc(
         }
         WM_MOUSEMOVE => {
             if !HOVER_ARMED.swap(true, Ordering::AcqRel) {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
                 let _ = SetTimer(hwnd, TIMER_EDGE_HOVER_ID, EDGE_HOVER_MS, None);
             }
             0
         }
+        WM_MOUSELEAVE_MSG => {
+            cancel_edge_hover_timer(hwnd);
+            0
+        }
         WM_TIMER if wparam == TIMER_EDGE_HOVER_ID => {
-            let _ = KillTimer(hwnd, TIMER_EDGE_HOVER_ID);
-            HOVER_ARMED.store(false, Ordering::Release);
-            let mut pt = POINT { x: 0, y: 0 };
-            let mut wr = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetCursorPos(&mut pt) != 0
-                && GetWindowRect(hwnd, &mut wr) != 0
-                && pt.x >= wr.left
-                && pt.x <= wr.right
-                && pt.y >= wr.top
-                && pt.y <= wr.bottom
-            {
-                show_drawer_overlay();
-            }
+            handle_edge_hover_timer(hwnd);
             0
         }
         WM_LBUTTONDOWN => {
-            let _ = KillTimer(hwnd, TIMER_EDGE_HOVER_ID);
-            HOVER_ARMED.store(false, Ordering::Release);
+            cancel_edge_hover_timer(hwnd);
             show_drawer_overlay();
+            0
+        }
+        WM_DESTROY => {
+            cancel_edge_hover_timer(hwnd);
             0
         }
         WM_ERASEBKGND => 1,
@@ -1460,4 +1613,59 @@ fn handle_drawer_wheel(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     #[allow(unsafe_code)]
     let _ = unsafe { InvalidateRect(hwnd, null(), 0) };
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round4_sync_and_hover_timer_and_explorer_arg_guards() {
+        assert!(!should_rescan_on_sync(
+            true,
+            true,
+            Language::En,
+            Language::En
+        ));
+        assert!(should_rescan_on_sync(
+            true,
+            false,
+            Language::En,
+            Language::En
+        ));
+        assert!(should_rescan_on_sync(
+            true,
+            true,
+            Language::En,
+            Language::Vi
+        ));
+
+        assert!(should_open_drawer_on_hover_timer(
+            true, true, false, false, true
+        ));
+        assert!(!should_open_drawer_on_hover_timer(
+            false, true, false, false, true
+        ));
+        assert!(!should_open_drawer_on_hover_timer(
+            true, false, false, false, true
+        ));
+        assert!(!should_open_drawer_on_hover_timer(
+            true, true, true, false, true
+        ));
+        assert!(!should_open_drawer_on_hover_timer(
+            true, true, false, true, true
+        ));
+        assert!(!should_open_drawer_on_hover_timer(
+            true, true, false, false, false
+        ));
+
+        assert_eq!(
+            format_explorer_select_arg(Path::new(r"\\?\C:\Users\Hình nền & 100% [2026]\a.lnk")),
+            r#"/select,"C:\Users\Hình nền & 100% [2026]\a.lnk""#
+        );
+        assert_eq!(
+            format_explorer_select_arg(Path::new(r#"C:\dir\weird"name.txt"#)),
+            r#"/select,"C:\dir\weirdname.txt""#
+        );
+    }
 }

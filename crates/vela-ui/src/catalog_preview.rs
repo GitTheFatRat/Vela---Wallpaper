@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
-use image::{AnimationDecoder, DynamicImage, Frame};
+use image::{AnimationDecoder, DynamicImage, Frame, Limits};
 use vela_core::catalog::{
     download_catalog_preview_video_with_validator, preview_video_ext_from_url, CatalogItem,
     CatalogPaths, MAX_CATALOG_PREVIEW_VIDEO_BYTES,
@@ -21,6 +21,8 @@ use vela_core::error::VelaError;
 pub const MAX_PREVIEW_WIDTH: u32 = 480;
 pub const MAX_PREVIEW_FRAMES: usize = 90;
 pub const MAX_PREVIEW_RAM_BYTES: usize = 48 * 1024 * 1024;
+const MAX_STATIC_WEBP_DIMENSION: u32 = 4096;
+const MAX_STATIC_WEBP_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 pub const MIN_FRAME_DELAY: Duration = Duration::from_millis(33);
 pub const MAX_FRAME_DELAY: Duration = Duration::from_millis(500);
 const POLL_REPAINT_DELAY: Duration = Duration::from_millis(150);
@@ -161,9 +163,14 @@ pub fn decode_animated_preview_bytes(
 }
 
 fn decode_static_webp_bytes(bytes: &[u8]) -> Result<DecodedAnimatedPreview, String> {
-    let reader = image::ImageReader::new(Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| format!("webp sniff failed: {err}"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_STATIC_WEBP_DIMENSION);
+    limits.max_image_height = Some(MAX_STATIC_WEBP_DIMENSION);
+    limits.max_alloc = Some(MAX_STATIC_WEBP_ALLOC_BYTES);
+    reader.limits(limits);
     let dyn_img = reader
         .decode()
         .map_err(|err| format!("webp decode failed: {err}"))?;
@@ -203,13 +210,21 @@ pub fn decode_animated_preview_file(
     decode_animated_preview_bytes(&bytes, ext, cancel)
 }
 
+struct ActiveWorkerGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Manages at most 1 active hover-to-play animated preview and 1 reusable `egui::TextureHandle`.
 pub struct HoverPreviewState {
     active_id: Option<String>,
     hovered_this_frame: Option<String>,
     rx: Option<Receiver<(String, Result<DecodedAnimatedPreview, String>)>>,
     cancel: Option<Arc<AtomicBool>>,
-    worker_active: Option<Arc<AtomicBool>>,
+    in_flight_count: Arc<AtomicUsize>,
     failed_ids: HashSet<String>,
     clip: Option<(String, DecodedAnimatedPreview)>,
     frame_idx: usize,
@@ -224,7 +239,7 @@ impl Default for HoverPreviewState {
             hovered_this_frame: None,
             rx: None,
             cancel: None,
-            worker_active: None,
+            in_flight_count: Arc::new(AtomicUsize::new(0)),
             failed_ids: HashSet::new(),
             clip: None,
             frame_idx: 0,
@@ -244,9 +259,7 @@ impl HoverPreviewState {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.worker_active
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::Acquire))
+        self.in_flight_count.load(Ordering::Acquire) > 0
     }
 
     pub fn clear_failed(&mut self) {
@@ -307,11 +320,16 @@ impl HoverPreviewState {
             }
             Ok((id, Err(err))) => {
                 tracing::warn!(catalog_id = %id, error = %err, "catalog hover preview failed");
-                self.failed_ids.insert(id);
+                if self.active_id.as_deref() == Some(id.as_str()) {
+                    self.failed_ids.insert(id);
+                }
                 self.rx = None;
                 self.cancel = None;
             }
             Err(TryRecvError::Disconnected) => {
+                if let Some(id) = self.active_id.clone() {
+                    self.failed_ids.insert(id);
+                }
                 self.rx = None;
                 self.cancel = None;
             }
@@ -329,37 +347,53 @@ impl HoverPreviewState {
         }
         let item_id = item.id.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        let active = Arc::new(AtomicBool::new(true));
+        let counter = Arc::clone(&self.in_flight_count);
+        counter.fetch_add(1, Ordering::AcqRel);
         let (tx, rx) = mpsc::channel();
         self.active_id = Some(item_id.clone());
         self.rx = Some(rx);
         self.cancel = Some(Arc::clone(&cancel));
-        self.worker_active = Some(Arc::clone(&active));
 
-        thread::spawn(move || {
-            let dest = paths.preview_video_path_for(&item);
-            let res = if dest.is_file() {
-                decode_animated_preview_file(&dest, &cancel)
-            } else {
-                let mut decoded_once = None;
-                let dl =
-                    download_catalog_preview_video_with_validator(&item, &paths, &cancel, |part| {
-                        let decoded = decode_animated_preview_file(part, &cancel)
-                            .map_err(|reason| VelaError::InvalidPackageManifest { reason })?;
-                        decoded_once = Some(decoded);
-                        Ok(())
-                    });
-                match dl {
-                    Ok(saved) => match decoded_once {
-                        Some(decoded) => Ok(decoded),
-                        None => decode_animated_preview_file(&saved, &cancel),
-                    },
-                    Err(err) => Err(err.to_string()),
+        let worker_id = item_id.clone();
+        let worker_counter = Arc::clone(&counter);
+        let spawned = thread::Builder::new()
+            .name("vela-hover-preview".to_string())
+            .spawn(move || {
+                let _guard = ActiveWorkerGuard(worker_counter);
+                let dest = paths.preview_video_path_for(&item);
+                let res = if dest.is_file() {
+                    decode_animated_preview_file(&dest, &cancel)
+                } else {
+                    let mut decoded_once = None;
+                    let dl = download_catalog_preview_video_with_validator(
+                        &item,
+                        &paths,
+                        &cancel,
+                        |part| {
+                            let decoded = decode_animated_preview_file(part, &cancel)
+                                .map_err(|reason| VelaError::InvalidPackageManifest { reason })?;
+                            decoded_once = Some(decoded);
+                            Ok(())
+                        },
+                    );
+                    match dl {
+                        Ok(saved) => match decoded_once {
+                            Some(decoded) => Ok(decoded),
+                            None => decode_animated_preview_file(&saved, &cancel),
+                        },
+                        Err(err) => Err(err.to_string()),
+                    }
+                };
+                if !cancel.load(Ordering::Acquire) {
+                    let _ = tx.send((worker_id, res));
                 }
-            };
-            active.store(false, Ordering::Release);
-            let _ = tx.send((item_id, res));
-        });
+            });
+        if spawned.is_err() {
+            counter.fetch_sub(1, Ordering::Release);
+            self.failed_ids.insert(item_id);
+            self.rx = None;
+            self.cancel = None;
+        }
     }
 
     /// Synchronizes hover target, advances the single active animated clip, and returns
@@ -491,5 +525,45 @@ mod tests {
             collect_bounded_frames(ram_iter, &cancel, 90, one_frame_bytes * 2).unwrap();
         assert_eq!(ram_capped.frames.len(), 2);
         assert!(ram_capped.total_ram_bytes <= one_frame_bytes * 2);
+    }
+
+    #[test]
+    fn round2_hover_preview_blacklists_disconnect_and_tracks_all_workers() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel::<(String, Result<DecodedAnimatedPreview, String>)>();
+        drop(tx);
+        let mut state = HoverPreviewState {
+            active_id: Some("crash-item".to_string()),
+            rx: Some(rx),
+            ..Default::default()
+        };
+        state.poll_worker(&ctx);
+        assert!(state.failed_ids.contains("crash-item"));
+        assert!(state.rx.is_none());
+
+        // Overlapping workers keep is_busy() true until every guard drops.
+        let c1 = Arc::clone(&state.in_flight_count);
+        let c2 = Arc::clone(&state.in_flight_count);
+        c1.fetch_add(1, Ordering::AcqRel);
+        let g1 = ActiveWorkerGuard(c1);
+        c2.fetch_add(1, Ordering::AcqRel);
+        let g2 = ActiveWorkerGuard(c2);
+        assert!(state.is_busy());
+        drop(g1);
+        assert!(state.is_busy());
+        drop(g2);
+        assert!(!state.is_busy());
+
+        // Cancelled error for a superseded item must never blacklist it.
+        let (tx2, rx2) = mpsc::channel();
+        tx2.send((
+            "item-a".to_string(),
+            Err("preview decode cancelled".to_string()),
+        ))
+        .unwrap();
+        state.active_id = Some("item-b".to_string());
+        state.rx = Some(rx2);
+        state.poll_worker(&ctx);
+        assert!(!state.failed_ids.contains("item-a"));
     }
 }

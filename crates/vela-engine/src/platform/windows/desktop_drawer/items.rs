@@ -399,6 +399,36 @@ pub mod win32 {
         icon_to_bgra(icon.0)
     }
 
+    fn make_top_down_bgra_bmi(size: u32) -> BITMAPINFO {
+        BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size as i32,
+                biHeight: -(size as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            // SAFETY: Zero-initialized `RGBQUAD` placeholder for 32-bit `BI_RGB` DIB header.
+            #[allow(unsafe_code)]
+            bmiColors: [unsafe { std::mem::zeroed() }],
+        }
+    }
+
+    fn ensure_alpha_opaque(bgra: &mut [u8]) {
+        // Fill alpha=255 if icon had zero alpha across every pixel (legacy BMP icons).
+        if bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+    }
+
     pub fn icon_to_bgra(hicon: HICON) -> Option<CachedIcon> {
         let mut info = ICONINFO {
             fIcon: 0,
@@ -434,24 +464,7 @@ pub mod win32 {
         if mem.0.is_null() {
             return None;
         }
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: size as i32,
-                biHeight: -(size as i32), // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            },
-            // SAFETY: Zero-initialized `RGBQUAD` placeholder for 32-bit `BI_RGB` DIB header.
-            #[allow(unsafe_code)]
-            bmiColors: [unsafe { std::mem::zeroed() }],
-        };
+        let mut bmi = make_top_down_bgra_bmi(size);
         let mut bgra = vec![0u8; (size * size * 4) as usize];
         // SAFETY: `bgra` buffer size exactly matches `size * size * 4` bytes for 32-bit `BI_RGB`.
         #[allow(unsafe_code)]
@@ -469,12 +482,7 @@ pub mod win32 {
         if lines == 0 {
             return None;
         }
-        // Fill alpha=255 if icon had zero alpha across every pixel (legacy BMP icons).
-        if bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
-            for px in bgra.as_chunks_mut::<4>().0 {
-                px[3] = 255;
-            }
-        }
+        ensure_alpha_opaque(&mut bgra);
         let _ = null::<u8>();
         Some(CachedIcon {
             width: size,

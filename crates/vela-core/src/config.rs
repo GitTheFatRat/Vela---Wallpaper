@@ -37,6 +37,67 @@ pub struct Config {
     pub general: GeneralConfig,
     pub taskbar: TaskbarConfig,
     pub desktop_drawer: DesktopDrawerConfig,
+    pub ui: UiAppearanceConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiBackgroundMode {
+    #[default]
+    Solid,
+    SyncWallpaper,
+    CustomImage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiAppearanceConfig {
+    pub background_mode: UiBackgroundMode,
+    pub custom_background_path: Option<String>,
+    pub glass_opacity: u8,
+    pub blur_strength: u8,
+    pub scrim_opacity: u8,
+    pub reduce_transparency: bool,
+}
+
+pub const DEFAULT_UI_GLASS_OPACITY: u8 = 78;
+pub const MIN_UI_GLASS_OPACITY: u8 = 40;
+pub const MAX_UI_GLASS_OPACITY: u8 = 100;
+pub const DEFAULT_UI_BLUR_STRENGTH: u8 = 14;
+pub const MAX_UI_BLUR_STRENGTH: u8 = 24;
+pub const DEFAULT_UI_SCRIM_OPACITY: u8 = 58;
+pub const MIN_UI_SCRIM_OPACITY: u8 = 20;
+pub const MAX_UI_SCRIM_OPACITY: u8 = 95;
+
+impl Default for UiAppearanceConfig {
+    fn default() -> Self {
+        Self {
+            background_mode: UiBackgroundMode::Solid,
+            custom_background_path: None,
+            glass_opacity: DEFAULT_UI_GLASS_OPACITY,
+            blur_strength: DEFAULT_UI_BLUR_STRENGTH,
+            scrim_opacity: DEFAULT_UI_SCRIM_OPACITY,
+            reduce_transparency: false,
+        }
+    }
+}
+
+impl UiAppearanceConfig {
+    pub fn normalize(&mut self) {
+        self.glass_opacity = self
+            .glass_opacity
+            .clamp(MIN_UI_GLASS_OPACITY, MAX_UI_GLASS_OPACITY);
+        self.blur_strength = self.blur_strength.min(MAX_UI_BLUR_STRENGTH);
+        self.scrim_opacity = self
+            .scrim_opacity
+            .clamp(MIN_UI_SCRIM_OPACITY, MAX_UI_SCRIM_OPACITY);
+        self.custom_background_path = self
+            .custom_background_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -558,6 +619,8 @@ impl Config {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+
+        self.ui.normalize();
     }
 }
 
@@ -992,5 +1055,62 @@ mod tests {
         custom.desktop_drawer.hotkey = Some("   ".to_string());
         custom.normalize();
         assert_eq!(custom.desktop_drawer.hotkey, None);
+    }
+
+    #[test]
+    fn ui_appearance_config_defaults_legacy_compat_and_normalize_bounds() {
+        let temp = TempDir::new("ui_appearance_compat");
+        let cfg_path = temp.path().join("config.toml");
+        fs::write(&cfg_path, "[general]\nlanguage = \"vi\"\n").unwrap();
+        let loaded = load_config(&cfg_path).unwrap();
+        assert_eq!(loaded.ui, UiAppearanceConfig::default());
+        assert_eq!(loaded.ui.background_mode, UiBackgroundMode::Solid);
+        assert_eq!(loaded.ui.custom_background_path, None);
+        assert_eq!(loaded.ui.glass_opacity, 78);
+        assert_eq!(loaded.ui.blur_strength, 14);
+        assert_eq!(loaded.ui.scrim_opacity, 58);
+        assert!(!loaded.ui.reduce_transparency);
+
+        let mut custom = Config::default();
+        custom.ui.background_mode = UiBackgroundMode::CustomImage;
+        custom.ui.custom_background_path = Some("  C:/img/bg.png  ".to_string());
+        custom.ui.glass_opacity = 5;
+        custom.ui.blur_strength = 99;
+        custom.ui.scrim_opacity = 250;
+        custom.ui.reduce_transparency = true;
+        custom.normalize();
+        assert_eq!(
+            custom.ui.custom_background_path.as_deref(),
+            Some("C:/img/bg.png")
+        );
+        assert_eq!(custom.ui.glass_opacity, 40);
+        assert_eq!(custom.ui.blur_strength, 24);
+        assert_eq!(custom.ui.scrim_opacity, 95);
+
+        save_config(&cfg_path, &custom).unwrap();
+        let round = load_config(&cfg_path).unwrap();
+        assert_eq!(round.ui, custom.ui);
+
+        custom.ui.glass_opacity = 200;
+        custom.ui.scrim_opacity = 1;
+        custom.ui.custom_background_path = Some("   ".to_string());
+        custom.normalize();
+        assert_eq!(custom.ui.glass_opacity, 100);
+        assert_eq!(custom.ui.scrim_opacity, 20);
+        assert_eq!(custom.ui.custom_background_path, None);
+    }
+
+    #[test]
+    fn round3_whitespace_drawer_hotkey_and_custom_bg_normalize_to_none() {
+        let temp = TempDir::new("round3_ws");
+        let cfg_path = temp.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.ui.background_mode = UiBackgroundMode::CustomImage;
+        cfg.ui.custom_background_path = Some("   \t  ".to_string());
+        cfg.desktop_drawer.hotkey = Some("   ".to_string());
+        save_config(&cfg_path, &cfg).unwrap();
+        let loaded = load_config(&cfg_path).unwrap();
+        assert_eq!(loaded.ui.custom_background_path, None);
+        assert_eq!(loaded.desktop_drawer.hotkey, None);
     }
 }

@@ -30,7 +30,7 @@ use vela_core::catalog::{
 };
 use vela_core::config::{
     load_config, save_config, Config, DisplayMode, DrawerEdge, FitMode, Language, PauseMode,
-    RendererBackend, TaskbarStyle,
+    RendererBackend, TaskbarStyle, UiBackgroundMode,
 };
 use vela_core::diagnostics::{
     build_system_report, clear_dir_contents, dir_size_bytes, SystemReportInput,
@@ -288,6 +288,12 @@ pub struct SettingsForm {
     pub drawer_show_edge_handle: bool,
     pub drawer_include_recycle_bin: bool,
     pub drawer_hotkey: String,
+    pub ui_background_mode: UiBackgroundMode,
+    pub ui_custom_background_path: String,
+    pub ui_glass_opacity: u8,
+    pub ui_blur_strength: u8,
+    pub ui_scrim_opacity: u8,
+    pub ui_reduce_transparency: bool,
 }
 
 impl SettingsForm {
@@ -353,6 +359,12 @@ impl SettingsForm {
             drawer_show_edge_handle: cfg.desktop_drawer.show_edge_handle,
             drawer_include_recycle_bin: cfg.desktop_drawer.include_recycle_bin,
             drawer_hotkey: cfg.desktop_drawer.hotkey.clone().unwrap_or_default(),
+            ui_background_mode: cfg.ui.background_mode,
+            ui_custom_background_path: cfg.ui.custom_background_path.clone().unwrap_or_default(),
+            ui_glass_opacity: cfg.ui.glass_opacity,
+            ui_blur_strength: cfg.ui.blur_strength,
+            ui_scrim_opacity: cfg.ui.scrim_opacity,
+            ui_reduce_transparency: cfg.ui.reduce_transparency,
         }
     }
 
@@ -427,6 +439,19 @@ impl SettingsForm {
                 Some(trimmed.to_string())
             }
         };
+        cfg.ui.background_mode = self.ui_background_mode;
+        cfg.ui.custom_background_path = {
+            let trimmed = self.ui_custom_background_path.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        cfg.ui.glass_opacity = self.ui_glass_opacity;
+        cfg.ui.blur_strength = self.ui_blur_strength;
+        cfg.ui.scrim_opacity = self.ui_scrim_opacity;
+        cfg.ui.reduce_transparency = self.ui_reduce_transparency;
 
         cfg.normalize();
     }
@@ -504,6 +529,7 @@ pub struct UiState {
     pub settings: SettingsForm,
     pub library: LibraryIndex,
     pub playlist_store: PlaylistStore,
+    pub selected_playlist_id: Option<String>,
     pub new_playlist_name: String,
     pub selected_entry_id: Option<String>,
     pub active_entry_id: Option<String>,
@@ -611,6 +637,8 @@ pub struct UiState {
     pub remote_catalog_preview_failed: HashSet<String>,
     pub remote_catalog_preview_textures: HashMap<String, (PathBuf, egui::TextureHandle)>,
     pub hover_preview: crate::catalog_preview::HoverPreviewState,
+    pub backdrop: crate::backdrop::BackdropState,
+    pub ui_preview: Option<vela_core::config::UiAppearanceConfig>,
     pub remote_catalog_install_id: Option<String>,
     pub remote_catalog_install_rx: Option<Receiver<CatalogInstallEvent>>,
     pub remote_catalog_install_cancel: Option<Arc<AtomicBool>>,
@@ -666,6 +694,7 @@ impl Drop for UiState {
             cancel.store(true, Ordering::Release);
         }
         self.hover_preview.stop_and_clear();
+        self.backdrop.clear();
     }
 }
 
@@ -982,6 +1011,7 @@ impl UiState {
             settings,
             library,
             playlist_store,
+            selected_playlist_id: None,
             new_playlist_name: String::new(),
             selected_entry_id: None,
             active_entry_id: None,
@@ -1077,6 +1107,8 @@ impl UiState {
             remote_catalog_preview_failed: HashSet::new(),
             remote_catalog_preview_textures: HashMap::new(),
             hover_preview: crate::catalog_preview::HoverPreviewState::default(),
+            backdrop: crate::backdrop::BackdropState::default(),
+            ui_preview: None,
             remote_catalog_install_id: None,
             remote_catalog_install_rx: None,
             remote_catalog_install_cancel: None,
@@ -1164,6 +1196,116 @@ impl UiState {
         }
         self.config = candidate;
         self.theme = theme;
+    }
+
+    pub fn effective_ui_config(&self) -> &vela_core::config::UiAppearanceConfig {
+        self.ui_preview.as_ref().unwrap_or(&self.config.ui)
+    }
+
+    pub fn cycle_ui_background_mode(&mut self) {
+        if self.config_locked {
+            let msg = self
+                .catalog
+                .t_args("error.state_file_locked", &[("file", "config.toml")]);
+            self.set_status(msg, true);
+            return;
+        }
+        // Only count a persisted custom image path so config.toml never saves an empty CustomImage.
+        let has_custom = self
+            .config
+            .ui
+            .custom_background_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        let (next, show_hint) = match self.config.ui.background_mode {
+            UiBackgroundMode::Solid => (UiBackgroundMode::SyncWallpaper, false),
+            UiBackgroundMode::SyncWallpaper if has_custom => (UiBackgroundMode::CustomImage, false),
+            UiBackgroundMode::SyncWallpaper => (UiBackgroundMode::Solid, true),
+            UiBackgroundMode::CustomImage => (UiBackgroundMode::Solid, false),
+        };
+        let mut candidate = self.config.clone();
+        candidate.ui.background_mode = next;
+        if let Err(err) = save_config(&self.paths.config_file, &candidate) {
+            self.set_status(err.to_string(), true);
+            return;
+        }
+        self.config = candidate;
+        self.settings.ui_background_mode = next;
+        if let Some(ref mut preview) = self.ui_preview {
+            preview.background_mode = next;
+        }
+        if show_hint {
+            self.set_status(
+                self.catalog.t("common.backdrop_custom_hint").to_string(),
+                false,
+            );
+        }
+    }
+
+    pub fn apply_ui_appearance_preview(&mut self) {
+        let mut preview = vela_core::config::UiAppearanceConfig {
+            background_mode: self.settings.ui_background_mode,
+            custom_background_path: {
+                let trimmed = self.settings.ui_custom_background_path.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            },
+            glass_opacity: self.settings.ui_glass_opacity,
+            blur_strength: self.settings.ui_blur_strength,
+            scrim_opacity: self.settings.ui_scrim_opacity,
+            reduce_transparency: self.settings.ui_reduce_transparency,
+        };
+        preview.normalize();
+        self.ui_preview = Some(preview);
+    }
+
+    pub fn discard_ui_appearance_preview(&mut self) {
+        self.ui_preview = None;
+        self.settings.ui_background_mode = self.config.ui.background_mode;
+        self.settings.ui_custom_background_path = self
+            .config
+            .ui
+            .custom_background_path
+            .clone()
+            .unwrap_or_default();
+        self.settings.ui_glass_opacity = self.config.ui.glass_opacity;
+        self.settings.ui_blur_strength = self.config.ui.blur_strength;
+        self.settings.ui_scrim_opacity = self.config.ui.scrim_opacity;
+        self.settings.ui_reduce_transparency = self.config.ui.reduce_transparency;
+    }
+
+    pub fn is_media_tool_busy(&self) -> bool {
+        self.is_boost_worker_busy() || self.is_upscale_worker_busy() || self.optimize_running
+    }
+
+    pub fn toggle_entry_favorite(&mut self, id: &str) {
+        if self.library_locked {
+            let msg = self
+                .catalog
+                .t_args("error.state_file_locked", &[("file", "library.json")]);
+            self.set_status(msg, true);
+            return;
+        }
+        let Some(entry) = self.library.get_mut(id) else {
+            return;
+        };
+        let next_fav = !entry.favorite;
+        entry.favorite = next_fav;
+        if self.selected_entry_id.as_deref() == Some(id) {
+            self.inspector.favorite = next_fav;
+        }
+        if let Err(err) = self.save_library() {
+            if let Some(entry) = self.library.get_mut(id) {
+                entry.favorite = !next_fav;
+            }
+            if self.selected_entry_id.as_deref() == Some(id) {
+                self.inspector.favorite = !next_fav;
+            }
+            self.set_status(err, true);
+        }
     }
 
     pub fn set_language(&mut self, language: Language) {
@@ -1477,6 +1619,17 @@ impl UiState {
             self.thumb_worker_active = None;
             self.backfill_thumbnails_filtered(!self.thumb_ffmpeg_missing);
         }
+    }
+
+    pub fn sync_backdrop(&mut self, ctx: &egui::Context) -> bool {
+        let updated = self.backdrop.poll(ctx);
+        let active_entry = self
+            .active_entry_id
+            .as_deref()
+            .and_then(|id| self.library.get(id));
+        let ui_cfg = self.ui_preview.as_ref().unwrap_or(&self.config.ui);
+        self.backdrop.sync(ctx, ui_cfg, active_entry);
+        updated
     }
 
     pub fn texture_for_entry(
@@ -1984,6 +2137,7 @@ impl UiState {
         }
         let blacklist_draft = std::mem::take(&mut self.settings.blacklist_draft);
         self.config = candidate;
+        self.ui_preview = None;
         self.settings = SettingsForm::from_config(&self.config);
         self.settings.blacklist_draft = blacklist_draft;
         match map_ipc_ack(self.ipc.send(&IpcRequest::ApplyConfig)) {
@@ -2010,6 +2164,10 @@ impl UiState {
     }
 
     pub fn clear_cache_dir(&mut self, target: &Path) {
+        if target == self.boost_cache_dir() && self.is_boost_worker_busy() {
+            self.set_status(self.catalog.t("addons.worker_busy").to_string(), false);
+            return;
+        }
         match clear_dir_contents(target) {
             Ok((count, freed)) => {
                 let mb = freed / (1024 * 1024);
@@ -2243,6 +2401,7 @@ impl UiState {
     pub fn shutdown_background_workers(&mut self) {
         self.signal_all_background_cancels();
         self.hover_preview.stop_and_clear();
+        self.backdrop.clear();
         self.update_check_rx = None;
         self.update_check_running = false;
         self.boost_meta_rx = None;
@@ -3145,6 +3304,9 @@ impl UiState {
     }
 
     pub fn locate_addon_exe(&mut self, idx: usize, chosen_exe: &Path) -> Result<(), String> {
+        if self.is_addon_worker_busy() || self.is_media_tool_busy() {
+            return Err(self.catalog.t("addons.worker_busy").to_string());
+        }
         let spec = self
             .addon_specs
             .get(idx)
@@ -3554,11 +3716,22 @@ impl UiState {
         let (tx, rx) = mpsc::channel();
         self.boost_warning = None;
         self.boost_detail.clear();
-        let initial_stage = if !self.boost_target_mode.is_enabled() {
-            "downscale"
-        } else {
-            "extract"
-        };
+        let src_dims = self
+            .boost_video_meta
+            .as_ref()
+            .and_then(|m| m.meta.as_ref().ok().map(|v| v.0))
+            .or_else(|| {
+                self.library
+                    .entries
+                    .iter()
+                    .find(|e| e.source_path == source_path)
+                    .and_then(|e| e.width.zip(e.height))
+            });
+        let initial_stage = resolve_boost_initial_stage(
+            self.boost_target_mode.is_enabled(),
+            self.boost_output_res,
+            src_dims,
+        );
         self.boost_eta.reset();
         self.boost_eta
             .update_at(initial_stage, 0, None, Instant::now());
@@ -3702,6 +3875,10 @@ impl UiState {
     }
 
     pub fn remove_addon_by_index(&mut self, idx: usize) {
+        if self.is_addon_worker_busy() || self.is_media_tool_busy() {
+            self.set_status(self.catalog.t("addons.worker_busy").to_string(), false);
+            return;
+        }
         if let Some(spec) = self.addon_specs.get(idx) {
             match remove_addon(&self.paths.addons_dir, spec) {
                 Ok(true) => {
@@ -4472,6 +4649,24 @@ fn extract_and_commit_addon(
             });
         }
     }
+}
+
+fn resolve_boost_initial_stage(
+    fps_enabled: bool,
+    output_res: BoostOutputResolution,
+    src_dims: Option<(u32, u32)>,
+) -> &'static str {
+    if fps_enabled {
+        return "extract";
+    }
+    if let (Some(target), Some((w, h))) = (output_res.as_upscale_target(), src_dims) {
+        if let Ok(Some(planned)) = plan_scale_dimensions(w, h, target) {
+            if planned.direction == ScaleDirection::Downscale {
+                return "downscale";
+            }
+        }
+    }
+    "extract"
 }
 
 #[cfg(test)]
@@ -6284,6 +6479,195 @@ mod tests {
         assert!(state.addons_ready_for_boost_plan(false, Some(ScaleDirection::Downscale)));
         assert!(!state.addons_ready_for_boost_plan(false, Some(ScaleDirection::Upscale)));
         assert!(!state.addons_ready_for_boost_plan(true, Some(ScaleDirection::Downscale)));
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn settings_form_roundtrips_ui_appearance_config() {
+        let mut cfg = Config::default();
+        cfg.ui.background_mode = UiBackgroundMode::CustomImage;
+        cfg.ui.custom_background_path = Some("  C:/wall/bg.png  ".to_string());
+        cfg.ui.glass_opacity = 62;
+        cfg.ui.blur_strength = 18;
+        cfg.ui.scrim_opacity = 72;
+        cfg.ui.reduce_transparency = true;
+
+        let mut form = SettingsForm::from_config(&cfg);
+        assert_eq!(form.ui_background_mode, UiBackgroundMode::CustomImage);
+        assert_eq!(form.ui_glass_opacity, 62);
+        assert_eq!(form.ui_blur_strength, 18);
+        assert_eq!(form.ui_scrim_opacity, 72);
+        assert!(form.ui_reduce_transparency);
+
+        form.ui_glass_opacity = 5;
+        form.ui_blur_strength = 99;
+        form.ui_scrim_opacity = 250;
+        let mut out = Config::default();
+        form.apply_to_config(&mut out);
+        assert_eq!(out.ui.background_mode, UiBackgroundMode::CustomImage);
+        assert_eq!(
+            out.ui.custom_background_path.as_deref(),
+            Some("C:/wall/bg.png")
+        );
+        assert_eq!(out.ui.glass_opacity, 40);
+        assert_eq!(out.ui.blur_strength, 24);
+        assert_eq!(out.ui.scrim_opacity, 95);
+        assert!(out.ui.reduce_transparency);
+    }
+
+    #[test]
+    fn round1_sidebar_toggles_preserve_ui_preview_and_settings_drafts() {
+        let paths = temp_paths("round1_ui_preview");
+        let mut state = UiState::new_with_paths(paths.clone());
+        let defaults = Config::default();
+
+        state.settings.max_fps = 144;
+        state.settings.ui_background_mode = UiBackgroundMode::CustomImage;
+        state.settings.ui_custom_background_path = "C:/unsaved/bg.png".to_string();
+        state.settings.ui_blur_strength = 22;
+        state.settings.ui_scrim_opacity = 30;
+        state.settings.ui_glass_opacity = 48;
+        state.settings.ui_reduce_transparency = false;
+        state.apply_ui_appearance_preview();
+
+        state.set_theme(ThemeMode::Light);
+        state.set_language(Language::Vi);
+        state.cycle_ui_background_mode();
+
+        let disk = load_config(&paths.config_file).unwrap();
+        assert_eq!(disk.general.theme, vela_core::config::UiTheme::Light);
+        assert_eq!(disk.general.language, Language::Vi);
+        assert_eq!(disk.ui.background_mode, UiBackgroundMode::SyncWallpaper);
+        assert_eq!(disk.ui.custom_background_path, None);
+        assert_eq!(disk.ui.blur_strength, defaults.ui.blur_strength);
+        assert_eq!(disk.ui.scrim_opacity, defaults.ui.scrim_opacity);
+        assert_eq!(disk.ui.glass_opacity, defaults.ui.glass_opacity);
+        assert_eq!(disk.performance.max_fps, defaults.performance.max_fps);
+        assert_eq!(state.settings.max_fps, 144);
+        assert_eq!(
+            state.effective_ui_config().background_mode,
+            UiBackgroundMode::SyncWallpaper
+        );
+        assert_eq!(state.effective_ui_config().blur_strength, 22);
+
+        // No persisted custom image -> SyncWallpaper cycles back to Solid and shows hint.
+        state.cycle_ui_background_mode();
+        let disk_after = load_config(&paths.config_file).unwrap();
+        assert_eq!(disk_after.ui.background_mode, UiBackgroundMode::Solid);
+        assert_eq!(disk_after.ui.custom_background_path, None);
+        assert!(!state.status_is_error);
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some(state.catalog.t("common.backdrop_custom_hint"))
+        );
+
+        // Locked config must error before emitting any hint.
+        state.config.ui.background_mode = UiBackgroundMode::SyncWallpaper;
+        state.config_locked = true;
+        state.status_message = None;
+        state.status_is_error = false;
+        state.cycle_ui_background_mode();
+        assert!(state.status_is_error);
+        assert_ne!(
+            state.status_message.as_deref(),
+            Some(state.catalog.t("common.backdrop_custom_hint"))
+        );
+
+        // Saving persists preview edits and clears ui_preview override.
+        state.config_locked = false;
+        state.settings.ui_background_mode = UiBackgroundMode::CustomImage;
+        state.settings.ui_custom_background_path = "C:/saved/bg.png".to_string();
+        state.save_settings();
+        assert!(state.ui_preview.is_none());
+        let saved = load_config(&paths.config_file).unwrap();
+        assert_eq!(saved.ui.background_mode, UiBackgroundMode::CustomImage);
+        assert_eq!(
+            saved.ui.custom_background_path.as_deref(),
+            Some("C:/saved/bg.png")
+        );
+        assert_eq!(saved.ui.blur_strength, 22);
+        let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[test]
+    fn round2_boost_initial_stage_distinguishes_upscale_downscale_and_fps() {
+        assert_eq!(
+            resolve_boost_initial_stage(false, BoostOutputResolution::Uhd4K, Some((1920, 1080))),
+            "extract"
+        );
+        assert_eq!(
+            resolve_boost_initial_stage(false, BoostOutputResolution::Fhd1080p, Some((3840, 2160))),
+            "downscale"
+        );
+        assert_eq!(
+            resolve_boost_initial_stage(true, BoostOutputResolution::Fhd1080p, Some((3840, 2160))),
+            "extract"
+        );
+        assert_eq!(
+            resolve_boost_initial_stage(false, BoostOutputResolution::Uhd4K, None),
+            "extract"
+        );
+    }
+
+    #[test]
+    fn round3_discard_ui_preview_and_busy_guards_for_cache_and_addons() {
+        let paths = temp_paths("round3_guards");
+        let mut state = UiState::new_with_paths(paths.clone());
+
+        state.settings.ui_background_mode = UiBackgroundMode::CustomImage;
+        state.settings.ui_custom_background_path = "C:/unsaved/test.png".to_string();
+        state.settings.ui_blur_strength = 23;
+        state.settings.ui_reduce_transparency = true;
+        state.apply_ui_appearance_preview();
+        assert!(state.ui_preview.is_some());
+
+        state.discard_ui_appearance_preview();
+        assert!(state.ui_preview.is_none());
+        assert_eq!(
+            state.effective_ui_config().background_mode,
+            state.config.ui.background_mode
+        );
+        assert_eq!(
+            state.settings.ui_custom_background_path,
+            state
+                .config
+                .ui
+                .custom_background_path
+                .clone()
+                .unwrap_or_default()
+        );
+        assert_eq!(
+            state.settings.ui_blur_strength,
+            state.config.ui.blur_strength
+        );
+        assert_eq!(
+            state.settings.ui_reduce_transparency,
+            state.config.ui.reduce_transparency
+        );
+
+        let boost_dir = state.boost_cache_dir();
+        fs::create_dir_all(&boost_dir).unwrap();
+        let boost_file = boost_dir.join("active.mp4");
+        fs::write(&boost_file, b"keep-me").unwrap();
+
+        let fake_addon = paths.addons_dir.join("ffmpeg").join("ffmpeg.exe");
+        fs::create_dir_all(fake_addon.parent().unwrap()).unwrap();
+        fs::write(&fake_addon, b"keep-bin").unwrap();
+
+        let flag = Arc::new(AtomicBool::new(true));
+        state.boost_worker_active = Some(Arc::clone(&flag));
+        assert!(state.is_media_tool_busy());
+
+        state.clear_cache_dir(&boost_dir);
+        assert!(boost_file.exists());
+        state.remove_addon_by_index(0);
+        assert!(fake_addon.exists());
+        assert!(state.locate_addon_exe(0, &fake_addon).is_err());
+
+        flag.store(false, Ordering::Release);
+        assert!(!state.is_media_tool_busy());
+        state.clear_cache_dir(&boost_dir);
+        assert!(!boost_file.exists());
         let _ = fs::remove_dir_all(&paths.base_dir);
     }
 }

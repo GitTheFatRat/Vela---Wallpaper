@@ -248,4 +248,21 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn round4_scroll_clamp_after_filter_shrink_and_empty_hit_test_across_dpi() {
+        for dpi in [96u32, 120, 144] {
+            let full = compute_grid_layout(scale_px(620, dpi), scale_px(500, dpi), 54, dpi);
+            let scrolled = clamp_scroll(full.max_scroll, full.max_scroll);
+            assert!(scrolled > 0);
+            let narrowed = compute_grid_layout(scale_px(620, dpi), scale_px(500, dpi), 2, dpi);
+            assert_eq!(narrowed.max_scroll, 0);
+            assert_eq!(clamp_scroll(scrolled, narrowed.max_scroll), 0);
+            let empty = compute_grid_layout(scale_px(620, dpi), scale_px(500, dpi), 0, dpi);
+            assert_eq!(
+                hit_test_grid(&empty, 0, 0, empty.pad_x + 5, empty.content_top + 5),
+                None
+            );
+        }
+    }
 }
