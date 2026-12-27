@@ -2,6 +2,8 @@
 pub mod audio;
 #[allow(dead_code)]
 pub mod d3d11_mf;
+pub mod desktop_drawer;
+pub mod desktop_icons;
 #[allow(dead_code)]
 pub mod pipe;
 pub mod power;

@@ -3,7 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::VelaError;
+use crate::upscale::{
+    classify_scale_direction, plan_scale_dimensions, ScaleDirection, UpscaleTarget,
+};
 
 pub const VIDEO_ENCODER_FALLBACK_CHAIN: [&str; 4] =
     ["hevc_nvenc", "hevc_amf", "hevc_qsv", "libx264"];
@@ -27,6 +32,7 @@ impl BoostFactor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetFpsMode {
+    Off,
     X2,
     X4,
     Fps60,
@@ -36,9 +42,14 @@ pub enum TargetFpsMode {
 }
 
 impl TargetFpsMode {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
     pub fn resolve_target_fps(self, source_fps: u32) -> Result<u32, String> {
         let src = source_fps.max(1);
         let target = match self {
+            Self::Off => return Ok(src),
             Self::X2 => src.saturating_mul(2),
             Self::X4 => src.saturating_mul(4),
             Self::Fps60 => 60,
@@ -60,11 +71,105 @@ impl TargetFpsMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BoostOutputResolution {
     #[default]
     MatchDisplay,
     Source,
+    Hd720p,
+    Fhd1080p,
+    Qhd2K,
+    Uhd4K,
+}
+
+impl BoostOutputResolution {
+    /// Ordered user-facing presets for bidirectional Boost scaling (`Off -> 720p -> 1080p -> 2K -> 4K`).
+    pub const ALL_TIERS: [Self; 5] = [
+        Self::Source,
+        Self::Hd720p,
+        Self::Fhd1080p,
+        Self::Qhd2K,
+        Self::Uhd4K,
+    ];
+
+    pub fn as_upscale_target(self) -> Option<UpscaleTarget> {
+        match self {
+            Self::Hd720p => Some(UpscaleTarget::Hd720p),
+            Self::Fhd1080p => Some(UpscaleTarget::Fhd1080p),
+            Self::Qhd2K => Some(UpscaleTarget::Qhd2K),
+            Self::Uhd4K => Some(UpscaleTarget::Uhd4K),
+            Self::Source | Self::MatchDisplay => None,
+        }
+    }
+
+    pub fn cache_tag(self) -> Option<&'static str> {
+        self.as_upscale_target().map(UpscaleTarget::tag_label)
+    }
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Source => "upscale.target_off",
+            Self::Hd720p => "upscale.target_720p",
+            Self::Fhd1080p => "upscale.target_1080p",
+            Self::Qhd2K => "upscale.target_2k",
+            Self::Uhd4K => "upscale.target_4k",
+            Self::MatchDisplay => "addons.res_match_display",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoostAddonRequirements {
+    pub needs_ffmpeg: bool,
+    pub needs_rife: bool,
+    pub needs_realesrgan: bool,
+}
+
+/// Computes which external tools are required for a Boost job (`Downscale`-only requires only `ffmpeg`).
+pub fn compute_boost_addon_requirements(
+    fps_enabled: bool,
+    scale_direction: Option<ScaleDirection>,
+) -> BoostAddonRequirements {
+    let needs_realesrgan = matches!(scale_direction, Some(ScaleDirection::Upscale));
+    let needs_rife = fps_enabled;
+    let needs_ffmpeg = needs_rife
+        || matches!(
+            scale_direction,
+            Some(ScaleDirection::Upscale | ScaleDirection::Downscale)
+        );
+    BoostAddonRequirements {
+        needs_ffmpeg,
+        needs_rife,
+        needs_realesrgan,
+    }
+}
+
+/// Builds a collision-free output path inside `cache\boost\` with `[720p]`/`[1080p]`/`[2K]`/`[4K]` tags.
+pub fn build_boost_cache_output_path(
+    boost_root: &Path,
+    source: &Path,
+    output_res: BoostOutputResolution,
+    scale_direction: ScaleDirection,
+    target_fps: Option<u32>,
+) -> PathBuf {
+    let stem = source
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "boosted".to_string());
+    let tag = if scale_direction != ScaleDirection::Same {
+        output_res.cache_tag()
+    } else {
+        None
+    };
+    let name = match (tag, target_fps) {
+        (Some(t), Some(fps)) => format!("{stem} [{t}]_{fps}fps.mp4"),
+        (Some(t), None) => format!("{stem} [{t}].mp4"),
+        (None, Some(fps)) => format!("{stem}_{fps}fps.mp4"),
+        (None, None) => format!("{stem}.mp4"),
+    };
+    boost_root.join(name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,6 +186,8 @@ pub struct BoostPlan {
     pub target_fps: u32,
     pub ratio: f32,
     pub output_size: (u32, u32),
+    pub scale_direction: ScaleDirection,
+    pub esrgan_scale_factor: u32,
     pub rife_target_frames: u64,
     pub rife_supports_arbitrary_n: bool,
     pub rife_passes: u32,
@@ -159,8 +266,34 @@ fn clamp_even_fit(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) 
     (w.max(2), h.max(2))
 }
 
+fn resolve_boost_output_size(
+    src_w: u32,
+    src_h: u32,
+    output_res: BoostOutputResolution,
+    display_size: (u32, u32),
+) -> Result<((u32, u32), ScaleDirection, u32), String> {
+    if let Some(target) = output_res.as_upscale_target() {
+        let dims = plan_scale_dimensions(src_w, src_h, target)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "no target resolution selected".to_string())?;
+        return Ok(((dims.width, dims.height), dims.direction, dims.scale_factor));
+    }
+    match output_res {
+        BoostOutputResolution::MatchDisplay => {
+            let size = clamp_even_fit(src_w, src_h, display_size.0, display_size.1);
+            let dir = classify_scale_direction(src_w, src_h, size.0, size.1);
+            Ok((size, dir, 1))
+        }
+        _ => Ok((
+            (src_w.max(2) & !1, src_h.max(2) & !1),
+            ScaleDirection::Same,
+            1,
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-/// Computes a safe Boost FPS plan supporting arbitrary targets (e.g. `25 -> 60`) and fallbacks.
+/// Computes a safe Boost FPS + bidirectional resolution plan (`Same` / `Upscale` / `Downscale`).
 pub fn compute_boost_plan(
     src_w: u32,
     src_h: u32,
@@ -175,17 +308,24 @@ pub fn compute_boost_plan(
     vram_mb: Option<u64>,
 ) -> Result<BoostPlan, String> {
     let src = src_fps.max(1);
+    let fps_enabled = target_mode.is_enabled();
     let target_fps = target_mode.resolve_target_fps(src)?;
     let ratio = target_fps as f32 / src as f32;
-    let output_size = match output_res {
-        BoostOutputResolution::MatchDisplay => {
-            clamp_even_fit(src_w, src_h, display_size.0, display_size.1)
-        }
-        BoostOutputResolution::Source => (src_w.max(2) & !1, src_h.max(2) & !1),
-    };
+    let (output_size, scale_direction, esrgan_scale_factor) =
+        resolve_boost_output_size(src_w, src_h, output_res, display_size)?;
+    if !fps_enabled && scale_direction == ScaleDirection::Same {
+        return Err("Select a target FPS or a different resolution.".to_string());
+    }
 
     let src_frames = duration_secs.max(1).saturating_mul(u64::from(src));
-    let (rife_target_frames, rife_passes, post_fps_filter) = if rife_supports_n {
+    let (rife_target_frames, rife_passes, post_fps_filter) = if !fps_enabled {
+        let frames = if scale_direction == ScaleDirection::Upscale {
+            src_frames
+        } else {
+            0
+        };
+        (frames, 0, None)
+    } else if rife_supports_n {
         let frames = ((src_frames as f64) * (f64::from(target_fps) / f64::from(src)))
             .round()
             .max(1.0) as u64;
@@ -199,13 +339,17 @@ pub fn compute_boost_plan(
     };
 
     let mut warnings = Vec::new();
-    if ratio > 4.0 {
+    if fps_enabled && ratio > 4.0 {
         warnings.push(format!(
             "Ratio {ratio:.1}x exceeds 4x and may cause motion artifacts."
         ));
     }
     let is_4k = output_size.0 >= 3840 && output_size.1 >= 2160;
-    if is_4k && target_fps > 120 && (is_igpu || vram_mb.is_some_and(|mb| mb < MIN_4K_240_VRAM_MB)) {
+    if fps_enabled
+        && is_4k
+        && target_fps > 120
+        && (is_igpu || vram_mb.is_some_and(|mb| mb < MIN_4K_240_VRAM_MB))
+    {
         warnings.push("4K >120fps requires a discrete GPU with at least 2 GB VRAM.".to_string());
     }
 
@@ -214,6 +358,8 @@ pub fn compute_boost_plan(
         target_fps,
         ratio,
         output_size,
+        scale_direction,
+        esrgan_scale_factor,
         rife_target_frames,
         rife_supports_arbitrary_n: rife_supports_n,
         rife_passes,
@@ -226,6 +372,9 @@ pub fn compute_boost_plan(
 
 /// Estimates temporary disk space required for a computed `BoostPlan`.
 pub fn estimate_boost_plan_disk_bytes(plan: &BoostPlan) -> u64 {
+    if plan.rife_passes == 0 && plan.scale_direction == ScaleDirection::Downscale {
+        return 32 * 1024 * 1024;
+    }
     let approx_frame_bytes = (u64::from(plan.output_size.0) * u64::from(plan.output_size.1)) / 4;
     plan.rife_target_frames
         .saturating_mul(approx_frame_bytes.max(16 * 1024))
@@ -274,11 +423,12 @@ pub fn build_rife_plan_args(
     args
 }
 
-/// Builds safe argv for extracting video frames as PNG with `-nostdin -y` and `-progress pipe:1`.
-pub fn build_ffmpeg_extract_args(
+/// Builds safe argv for extracting video frames as PNG with configurable scale filter (`lanczos` for downscale).
+pub fn build_ffmpeg_extract_args_with_filter(
     source: &Path,
     output_pattern: &Path,
     output_size: (u32, u32),
+    scale_flags: &str,
 ) -> Vec<String> {
     let w = output_size.0.max(2) & !1;
     let h = output_size.1.max(2) & !1;
@@ -292,7 +442,7 @@ pub fn build_ffmpeg_extract_args(
         "-i".to_string(),
         source.to_string_lossy().into_owned(),
         "-vf".to_string(),
-        format!("scale={w}:{h}:flags=fast_bilinear"),
+        format!("scale={w}:{h}:flags={scale_flags}"),
         "-an".to_string(),
         "-sn".to_string(),
         "-dn".to_string(),
@@ -300,6 +450,15 @@ pub fn build_ffmpeg_extract_args(
         "1".to_string(),
         output_pattern.to_string_lossy().into_owned(),
     ]
+}
+
+/// Builds safe argv for extracting video frames as PNG with `-nostdin -y` and `-progress pipe:1`.
+pub fn build_ffmpeg_extract_args(
+    source: &Path,
+    output_pattern: &Path,
+    output_size: (u32, u32),
+) -> Vec<String> {
+    build_ffmpeg_extract_args_with_filter(source, output_pattern, output_size, "fast_bilinear")
 }
 
 /// Manual non-destructive H.264 optimization presets (avoids HEVC on Win10 without extension).
@@ -428,10 +587,12 @@ pub fn build_optimize_video_args(
     ])
 }
 
-/// Three pipeline stages of an offline Boost FPS pre-render job.
+/// Pipeline stages of an offline Boost FPS / bidirectional scale pre-render job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoostStage {
     Extract,
+    Upscale,
+    Downscale,
     Interpolate,
     Encode,
 }
@@ -440,6 +601,8 @@ impl BoostStage {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Extract => "extract",
+            Self::Upscale => "upscale",
+            Self::Downscale => "downscale",
             Self::Interpolate => "interpolate",
             Self::Encode => "encode",
         }
@@ -457,6 +620,8 @@ pub fn boost_overall_progress(stage: BoostStage, stage_fraction: f32) -> f32 {
     };
     match stage {
         BoostStage::Extract => f * 0.20,
+        BoostStage::Upscale => 0.20 + f * 0.30,
+        BoostStage::Downscale => f,
         BoostStage::Interpolate => 0.20 + f * 0.60,
         BoostStage::Encode => 0.80 + f * 0.20,
     }
@@ -1039,6 +1204,173 @@ mod tests {
             select_best_rife_model(&["rife-v2.3".to_string(), "rife-v4.6".to_string()]);
         assert_eq!(model, "rife-v4.6");
         assert!(supports_n);
+    }
+
+    #[test]
+    fn bidirectional_boost_scale_plans_tags_and_addon_requirements() {
+        // Upscale only: 1280x720 -> 1080p requires ffmpeg + realesrgan, not RIFE.
+        let up = compute_boost_plan(
+            1280,
+            720,
+            30,
+            10,
+            TargetFpsMode::Off,
+            BoostOutputResolution::Fhd1080p,
+            (1920, 1080),
+            true,
+            "rife-v4.6",
+            false,
+            Some(8192),
+        )
+        .unwrap();
+        assert_eq!(up.output_size, (1920, 1080));
+        assert_eq!(up.scale_direction, ScaleDirection::Upscale);
+        assert_eq!(up.esrgan_scale_factor, 2);
+        assert_eq!(up.rife_passes, 0);
+        assert_eq!(
+            compute_boost_addon_requirements(up.rife_passes > 0, Some(up.scale_direction)),
+            BoostAddonRequirements {
+                needs_ffmpeg: true,
+                needs_rife: false,
+                needs_realesrgan: true,
+            }
+        );
+
+        // Downscale only: 3840x2160 -> 1080p requires ONLY ffmpeg.
+        let down = compute_boost_plan(
+            3840,
+            2160,
+            60,
+            10,
+            TargetFpsMode::Off,
+            BoostOutputResolution::Fhd1080p,
+            (1920, 1080),
+            true,
+            "rife-v4.6",
+            false,
+            Some(8192),
+        )
+        .unwrap();
+        assert_eq!(down.output_size, (1920, 1080));
+        assert_eq!(down.scale_direction, ScaleDirection::Downscale);
+        assert_eq!(down.esrgan_scale_factor, 1);
+        assert_eq!(down.rife_passes, 0);
+        assert_eq!(
+            compute_boost_addon_requirements(down.rife_passes > 0, Some(down.scale_direction)),
+            BoostAddonRequirements {
+                needs_ffmpeg: true,
+                needs_rife: false,
+                needs_realesrgan: false,
+            }
+        );
+
+        // Downscale + RIFE: requires ffmpeg + RIFE, NEVER realesrgan.
+        let down_fps = compute_boost_plan(
+            3840,
+            2160,
+            30,
+            10,
+            TargetFpsMode::Fps60,
+            BoostOutputResolution::Hd720p,
+            (1920, 1080),
+            true,
+            "rife-v4.6",
+            false,
+            Some(8192),
+        )
+        .unwrap();
+        assert_eq!(down_fps.output_size, (1280, 720));
+        assert_eq!(down_fps.scale_direction, ScaleDirection::Downscale);
+        assert_eq!(
+            compute_boost_addon_requirements(
+                down_fps.rife_passes > 0,
+                Some(down_fps.scale_direction)
+            ),
+            BoostAddonRequirements {
+                needs_ffmpeg: true,
+                needs_rife: true,
+                needs_realesrgan: false,
+            }
+        );
+
+        // Same + FPS Off is rejected as no-op.
+        assert!(compute_boost_plan(
+            1920,
+            1080,
+            60,
+            10,
+            TargetFpsMode::Off,
+            BoostOutputResolution::Fhd1080p,
+            (1920, 1080),
+            true,
+            "rife-v4.6",
+            false,
+            Some(8192),
+        )
+        .is_err());
+
+        // Distinct cache tags inside cache\boost\.
+        let root = Path::new("cache/boost");
+        let src = Path::new("clip.mp4");
+        let names: Vec<_> = [
+            BoostOutputResolution::Hd720p,
+            BoostOutputResolution::Fhd1080p,
+            BoostOutputResolution::Qhd2K,
+            BoostOutputResolution::Uhd4K,
+        ]
+        .iter()
+        .map(|res| {
+            build_boost_cache_output_path(root, src, *res, ScaleDirection::Downscale, None)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+        assert_eq!(
+            names,
+            vec![
+                "clip [720p].mp4",
+                "clip [1080p].mp4",
+                "clip [2K].mp4",
+                "clip [4K].mp4",
+            ]
+        );
+        assert_eq!(
+            build_boost_cache_output_path(
+                root,
+                src,
+                BoostOutputResolution::Fhd1080p,
+                ScaleDirection::Downscale,
+                Some(60),
+            )
+            .file_name()
+            .unwrap(),
+            "clip [1080p]_60fps.mp4"
+        );
+        assert_eq!(
+            build_boost_cache_output_path(
+                root,
+                src,
+                BoostOutputResolution::Source,
+                ScaleDirection::Same,
+                Some(60),
+            )
+            .file_name()
+            .unwrap(),
+            "clip_60fps.mp4"
+        );
+
+        // Serde compatibility check.
+        let parsed: BoostOutputResolution = serde_json::from_str("\"hd720p\"").unwrap();
+        assert_eq!(parsed, BoostOutputResolution::Hd720p);
+        let parsed_legacy: BoostOutputResolution =
+            serde_json::from_str("\"match_display\"").unwrap();
+        assert_eq!(parsed_legacy, BoostOutputResolution::MatchDisplay);
+        assert_eq!(
+            BoostOutputResolution::default(),
+            BoostOutputResolution::MatchDisplay
+        );
     }
 
     #[test]

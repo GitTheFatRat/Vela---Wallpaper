@@ -166,7 +166,9 @@ fn show_updates_section(ui: &mut egui::Ui, state: &mut UiState) {
     }
     if !updates_enabled {
         ui.small(state.catalog.t("diagnostics.updates_unconfigured"));
-    } else if let Some(ref msg) = state.update_check_message {
+        return;
+    }
+    if let Some(ref msg) = state.update_check_message {
         let color = if state.update_check_is_error {
             crate::theme::Palette::for_mode(state.theme).danger
         } else {
@@ -174,6 +176,61 @@ fn show_updates_section(ui: &mut egui::Ui, state: &mut UiState) {
         };
         ui.colored_label(color, msg);
     }
+    show_update_action_controls(ui, state);
+}
+
+fn show_update_action_controls(ui: &mut egui::Ui, state: &mut UiState) {
+    if state.update_download_running {
+        let frac = if state.update_download_total > 0 {
+            (state.update_download_downloaded as f32 / state.update_download_total as f32)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        ui.add(
+            egui::ProgressBar::new(frac)
+                .show_percentage()
+                .text(state.catalog.t("diagnostics.updates_downloading")),
+        );
+        if ui
+            .button(state.catalog.t("diagnostics.updates_cancel"))
+            .clicked()
+        {
+            state.cancel_update_download();
+        }
+        return;
+    }
+    if state.update_download_ready_path.is_some() {
+        if ui
+            .button(state.catalog.t("diagnostics.updates_apply_restart"))
+            .clicked()
+        {
+            state.apply_update_and_restart();
+        }
+        return;
+    }
+    let Some(ref latest) = state.update_latest.clone() else {
+        return;
+    };
+    if !latest.update_available {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if latest.has_verified_binary()
+            && ui
+                .button(state.catalog.t("diagnostics.updates_download"))
+                .clicked()
+        {
+            state.start_update_download();
+        }
+        if !latest.html_url.is_empty()
+            && ui
+                .button(state.catalog.t("diagnostics.updates_open_release"))
+                .clicked()
+        {
+            state.open_update_release_page(&latest.html_url);
+        }
+    });
 }
 
 #[cfg(test)]

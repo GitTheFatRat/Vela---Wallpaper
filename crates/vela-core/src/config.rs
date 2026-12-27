@@ -22,6 +22,7 @@ const DEFAULT_GPU_PREFERENCE: &str = "auto";
 const DEFAULT_ADDONS_DIR: &str = "tools";
 const DEFAULT_CACHE_DIR: &str = "cache";
 pub const DEFAULT_CATALOG_REPO: &str = "GitTheFatRat/video";
+pub const DEFAULT_UPDATE_REPO: &str = "GitTheFatRat/Vela---Wallpaper";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -35,6 +36,60 @@ pub struct Config {
     pub storage: StorageConfig,
     pub general: GeneralConfig,
     pub taskbar: TaskbarConfig,
+    pub desktop_drawer: DesktopDrawerConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawerEdge {
+    Left,
+    #[default]
+    Right,
+    Top,
+    Bottom,
+}
+
+impl DrawerEdge {
+    pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Top, Self::Bottom];
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Left => "drawer.edge_left",
+            Self::Right => "drawer.edge_right",
+            Self::Top => "drawer.edge_top",
+            Self::Bottom => "drawer.edge_bottom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopDrawerConfig {
+    pub enabled: bool,
+    pub hide_native_icons: bool,
+    pub edge: DrawerEdge,
+    pub show_edge_handle: bool,
+    pub include_recycle_bin: bool,
+    pub hotkey: Option<String>,
+}
+
+impl Default for DesktopDrawerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hide_native_icons: false,
+            edge: DrawerEdge::Right,
+            show_edge_handle: true,
+            include_recycle_bin: true,
+            hotkey: None,
+        }
+    }
+}
+
+impl DesktopDrawerConfig {
+    pub fn is_edge_handle_active(&self) -> bool {
+        self.enabled && self.show_edge_handle
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -404,11 +459,15 @@ pub struct GeneralConfig {
     pub theme: UiTheme,
     pub start_with_windows: bool,
     pub check_updates: bool,
-    #[serde(default)]
+    #[serde(default = "default_update_repo")]
     pub update_repo: Option<String>,
     #[serde(default = "default_catalog_repo")]
     pub catalog_repo: Option<String>,
     pub tray_hotkeys: BTreeMap<String, String>,
+}
+
+fn default_update_repo() -> Option<String> {
+    Some(DEFAULT_UPDATE_REPO.to_string())
 }
 
 fn default_catalog_repo() -> Option<String> {
@@ -422,7 +481,7 @@ impl Default for GeneralConfig {
             theme: UiTheme::default(),
             start_with_windows: false,
             check_updates: true,
-            update_repo: None,
+            update_repo: default_update_repo(),
             catalog_repo: default_catalog_repo(),
             tray_hotkeys: BTreeMap::new(),
         }
@@ -483,7 +542,6 @@ impl Config {
             .update_repo
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
             .map(str::to_string);
 
         self.general.catalog_repo = self
@@ -491,6 +549,14 @@ impl Config {
             .catalog_repo
             .as_deref()
             .map(str::trim)
+            .map(str::to_string);
+
+        self.desktop_drawer.hotkey = self
+            .desktop_drawer
+            .hotkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string);
     }
 }
@@ -896,5 +962,35 @@ mod tests {
             resolve_configured_fps_cap(false, 60, false, Some(100.0)),
             Some(60)
         );
+    }
+
+    #[test]
+    fn desktop_drawer_config_defaults_and_legacy_toml_compat() {
+        let temp = TempDir::new("drawer_cfg_compat");
+        let cfg_path = temp.path().join("config.toml");
+        fs::write(&cfg_path, "[general]\nlanguage = \"vi\"\n").unwrap();
+        let loaded = load_config(&cfg_path).unwrap();
+        assert_eq!(loaded.desktop_drawer, DesktopDrawerConfig::default());
+        assert!(!loaded.desktop_drawer.enabled);
+        assert!(!loaded.desktop_drawer.hide_native_icons);
+        assert_eq!(loaded.desktop_drawer.edge, DrawerEdge::Right);
+        assert!(loaded.desktop_drawer.show_edge_handle);
+        assert!(loaded.desktop_drawer.include_recycle_bin);
+        assert_eq!(loaded.desktop_drawer.hotkey, None);
+
+        let mut custom = Config::default();
+        custom.desktop_drawer.enabled = true;
+        custom.desktop_drawer.hide_native_icons = true;
+        custom.desktop_drawer.edge = DrawerEdge::Left;
+        custom.desktop_drawer.hotkey = Some("  Ctrl+Alt+D  ".to_string());
+        custom.normalize();
+        assert_eq!(custom.desktop_drawer.hotkey.as_deref(), Some("Ctrl+Alt+D"));
+        save_config(&cfg_path, &custom).unwrap();
+        let round = load_config(&cfg_path).unwrap();
+        assert_eq!(round.desktop_drawer, custom.desktop_drawer);
+
+        custom.desktop_drawer.hotkey = Some("   ".to_string());
+        custom.normalize();
+        assert_eq!(custom.desktop_drawer.hotkey, None);
     }
 }

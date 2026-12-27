@@ -52,6 +52,9 @@ use crate::platform::desktop::{
 };
 use crate::platform::windows::audio::{AudioPlaybackGuard, AudioSharedState};
 use crate::platform::windows::d3d11_mf::{query_adapter_vram_mb, D3d11WallpaperHost, MfError};
+use crate::platform::windows::desktop_drawer::{
+    destroy_desktop_drawer, sync_desktop_drawer_config,
+};
 use crate::platform::windows::pipe::{NamedPipeHandle, SingleInstanceGuard};
 use crate::platform::windows::power::query_power_status;
 use crate::platform::windows::priority::set_below_normal_priority;
@@ -64,7 +67,8 @@ use crate::platform::windows::taskbar_accent::{
     reapply_taskbar_accent, restore_all_taskbars, sync_taskbar_config, TaskbarGuard,
 };
 use crate::platform::windows::tray::{
-    set_tray_language, take_display_changed, update_tray_hotkeys, SystemTrayGuard,
+    set_tray_language, take_display_changed, update_drawer_hotkey, update_tray_hotkeys,
+    SystemTrayGuard,
 };
 use crate::platform::windows::wallpaper::{
     backup_original_wallpaper_once, restore_original_wallpaper, Win32WallpaperBackend,
@@ -1086,6 +1090,15 @@ impl DaemonApp {
         set_tray_language(cfg.general.language);
         #[cfg(windows)]
         update_tray_hotkeys(&cfg.general.tray_hotkeys);
+        #[cfg(windows)]
+        update_drawer_hotkey(
+            cfg.desktop_drawer
+                .enabled
+                .then(|| cfg.desktop_drawer.hotkey.clone())
+                .flatten(),
+        );
+        #[cfg(windows)]
+        sync_desktop_drawer_config(&cfg.desktop_drawer, cfg.general.theme, cfg.general.language);
         #[cfg(windows)]
         sync_taskbar_config(&cfg.taskbar);
         if cfg.display.mode != DisplayMode::PerMonitor && self.monitor_dims.len() > 1 {
@@ -2322,6 +2335,8 @@ impl DaemonApp {
         self.detach_desktop();
         #[cfg(windows)]
         restore_all_taskbars();
+        #[cfg(windows)]
+        destroy_desktop_drawer();
         self.taskbar_watcher = None;
         // winit 0.30.13 calls `wait_for_messages_impl` right after `about_to_wait` without
         // checking `exit_code()`; switching to `Poll` prevents blocking forever in `Wait`.
@@ -2797,6 +2812,20 @@ pub fn run_daemon(force_portable: bool) -> Result<(), String> {
     };
     #[cfg(windows)]
     update_tray_hotkeys(&config.general.tray_hotkeys);
+    #[cfg(windows)]
+    update_drawer_hotkey(
+        config
+            .desktop_drawer
+            .enabled
+            .then(|| config.desktop_drawer.hotkey.clone())
+            .flatten(),
+    );
+    #[cfg(windows)]
+    sync_desktop_drawer_config(
+        &config.desktop_drawer,
+        config.general.theme,
+        config.general.language,
+    );
     #[cfg(windows)]
     let _taskbar_guard = TaskbarGuard::new(&config.taskbar);
 

@@ -128,7 +128,7 @@ mod imp {
     use std::thread::{self, JoinHandle};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use vela_core::hotkeys::{parse_hotkey, HOTKEY_MUTE, HOTKEY_NEXT, HOTKEY_PAUSE};
+    use vela_core::hotkeys::{parse_hotkey, HOTKEY_DRAWER, HOTKEY_MUTE, HOTKEY_NEXT, HOTKEY_PAUSE};
     use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::RemoteDesktop::{
@@ -166,15 +166,18 @@ mod imp {
     const HOTKEY_ID_PAUSE: i32 = 2001;
     const HOTKEY_ID_NEXT: i32 = 2002;
     const HOTKEY_ID_MUTE: i32 = 2003;
+    const HOTKEY_ID_DRAWER: i32 = 2004;
     const HOTKEY_BIT_PAUSE: u8 = 1 << 0;
     const HOTKEY_BIT_NEXT: u8 = 1 << 1;
     const HOTKEY_BIT_MUTE: u8 = 1 << 2;
+    const HOTKEY_BIT_DRAWER: u8 = 1 << 3;
 
     pub(crate) fn hotkey_bit_for_id(id: i32) -> u8 {
         match id {
             HOTKEY_ID_PAUSE => HOTKEY_BIT_PAUSE,
             HOTKEY_ID_NEXT => HOTKEY_BIT_NEXT,
             HOTKEY_ID_MUTE => HOTKEY_BIT_MUTE,
+            HOTKEY_ID_DRAWER => HOTKEY_BIT_DRAWER,
             _ => 0,
         }
     }
@@ -197,7 +200,12 @@ mod imp {
         mut unregister_fn: impl FnMut(i32),
         mut register_fn: impl FnMut(i32, vela_core::hotkeys::HotkeyBinding) -> Result<(), String>,
     ) -> (u8, Vec<(&'static str, String)>) {
-        for id in [HOTKEY_ID_PAUSE, HOTKEY_ID_NEXT, HOTKEY_ID_MUTE] {
+        for id in [
+            HOTKEY_ID_PAUSE,
+            HOTKEY_ID_NEXT,
+            HOTKEY_ID_MUTE,
+            HOTKEY_ID_DRAWER,
+        ] {
             unregister_fn(id);
         }
         let mut mask = 0u8;
@@ -207,6 +215,7 @@ mod imp {
             (HOTKEY_PAUSE, HOTKEY_ID_PAUSE),
             (HOTKEY_NEXT, HOTKEY_ID_NEXT),
             (HOTKEY_MUTE, HOTKEY_ID_MUTE),
+            (HOTKEY_DRAWER, HOTKEY_ID_DRAWER),
         ] {
             let Some(raw) = map.get(action) else {
                 continue;
@@ -251,6 +260,13 @@ mod imp {
     static LAST_TASKBAR_CREATED_MS: AtomicU64 = AtomicU64::new(0);
     static HAS_TASKBAR_CREATED: AtomicBool = AtomicBool::new(false);
     static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
+
+    static DRAWER_HOTKEY: StdMutex<Option<String>> = StdMutex::new(None);
+
+    /// Returns the live hidden tray HWND (0 if not created yet).
+    pub fn tray_window_handle() -> usize {
+        TRAY_HWND.load(Ordering::Acquire)
+    }
 
     /// Returns true once when Explorer/Windows reported `WM_DISPLAYCHANGE` (monitor hotplug/resize).
     pub fn take_display_changed() -> bool {
@@ -366,6 +382,7 @@ mod imp {
         if restore_taskbar {
             crate::platform::windows::taskbar_accent::restore_all_taskbars();
         }
+        crate::platform::windows::desktop_drawer::destroy_desktop_drawer();
         delete_tray_icon(hwnd);
     }
 
@@ -459,13 +476,25 @@ mod imp {
 
     fn unregister_all_hotkeys(hwnd: HWND) {
         REGISTERED_HOTKEY_MASK.store(0, Ordering::Release);
-        for id in [HOTKEY_ID_PAUSE, HOTKEY_ID_NEXT, HOTKEY_ID_MUTE] {
+        for id in [
+            HOTKEY_ID_PAUSE,
+            HOTKEY_ID_NEXT,
+            HOTKEY_ID_MUTE,
+            HOTKEY_ID_DRAWER,
+        ] {
             crate::platform::windows::shell_win32::unregister_hotkey(hwnd as usize, id);
         }
     }
 
     fn sync_hotkeys_on_hwnd(hwnd: HWND) {
-        let map = TRAY_HOTKEYS.lock().map(|m| m.clone()).unwrap_or_default();
+        let mut map = TRAY_HOTKEYS.lock().map(|m| m.clone()).unwrap_or_default();
+        if let Ok(drawer_hk) = DRAWER_HOTKEY.lock() {
+            if let Some(ref hk) = *drawer_hk {
+                map.insert(HOTKEY_DRAWER.to_string(), hk.clone());
+            } else {
+                map.remove(HOTKEY_DRAWER);
+            }
+        }
         let (mask, errors) = sync_hotkeys_with_ops(
             &map,
             |id| crate::platform::windows::shell_win32::unregister_hotkey(hwnd as usize, id),
@@ -487,6 +516,19 @@ mod imp {
     pub fn update_tray_hotkeys(hotkeys: &BTreeMap<String, String>) {
         if let Ok(mut slot) = TRAY_HOTKEYS.lock() {
             *slot = hotkeys.clone();
+        }
+        let hwnd = TRAY_HWND.load(Ordering::Acquire);
+        if hwnd != 0 {
+            // SAFETY: Posts custom reload message to live hidden tray window.
+            #[allow(unsafe_code)]
+            let _ = unsafe { PostMessageW(hwnd as HWND, TRAY_RELOAD_HOTKEYS_MSG, 0, 0) };
+        }
+    }
+
+    /// Updates the optional Desktop Drawer global hotkey (registered only when enabled).
+    pub fn update_drawer_hotkey(hotkey: Option<String>) {
+        if let Ok(mut slot) = DRAWER_HOTKEY.lock() {
+            *slot = hotkey;
         }
         let hwnd = TRAY_HWND.load(Ordering::Acquire);
         if hwnd != 0 {
@@ -608,6 +650,7 @@ mod imp {
             HAS_TASKBAR_CREATED.store(true, Ordering::Release);
             crate::platform::windows::taskbar_layout::on_taskbar_created();
             crate::platform::windows::taskbar_accent::reapply_taskbar_accent();
+            crate::platform::windows::desktop_drawer::on_taskbar_created();
         }
     }
 
@@ -627,8 +670,10 @@ mod imp {
         }
         WTS_REGISTERED.store(wts_ok != 0, Ordering::Release);
         sync_hotkeys_on_hwnd(hwnd);
-        if crate::platform::windows::taskbar_accent::is_taskbar_effect_active() {
-            // SAFETY: Starts keep-alive timer on the tray window if taskbar effect was enabled before launch.
+        if crate::platform::windows::taskbar_accent::is_taskbar_effect_active()
+            || crate::platform::windows::desktop_drawer::is_edge_handle_timer_needed()
+        {
+            // SAFETY: Starts keep-alive timer on the tray window for taskbar or drawer edge handle.
             #[allow(unsafe_code)]
             let _ =
                 unsafe { SetTimer(hwnd, TIMER_TASKBAR_ACCENT_ID, TIMER_TASKBAR_ACCENT_MS, None) };
@@ -679,6 +724,18 @@ mod imp {
             handle_taskbar_created(hwnd);
             return 0;
         }
+        if crate::platform::windows::desktop_drawer::handle_drawer_wnd_message(msg) {
+            let need_timer = crate::platform::windows::taskbar_accent::is_taskbar_effect_active()
+                || crate::platform::windows::desktop_drawer::is_edge_handle_timer_needed();
+            if need_timer {
+                let _ = unsafe {
+                    SetTimer(hwnd, TIMER_TASKBAR_ACCENT_ID, TIMER_TASKBAR_ACCENT_MS, None)
+                };
+            } else {
+                let _ = unsafe { KillTimer(hwnd, TIMER_TASKBAR_ACCENT_ID) };
+            }
+            return 0;
+        }
         match msg {
             TRAY_CALLBACK_MSG => {
                 let evt = (lparam as u32) & 0xFFFF;
@@ -696,17 +753,21 @@ mod imp {
                     };
                     crate::platform::windows::taskbar_accent::reapply_taskbar_accent();
                 } else {
-                    let _ = unsafe { KillTimer(hwnd, TIMER_TASKBAR_ACCENT_ID) };
+                    if !crate::platform::windows::desktop_drawer::is_edge_handle_timer_needed() {
+                        let _ = unsafe { KillTimer(hwnd, TIMER_TASKBAR_ACCENT_ID) };
+                    }
                     crate::platform::windows::taskbar_accent::restore_all_taskbars();
                 }
                 0
             }
             WM_TIMER if wparam == TIMER_TASKBAR_ACCENT_ID => {
                 crate::platform::windows::taskbar_accent::reapply_taskbar_accent();
+                crate::platform::windows::desktop_drawer::refresh_edge_handle_visibility();
                 0
             }
             WM_DISPLAYCHANGE => {
                 DISPLAY_CHANGED.store(true, Ordering::Release);
+                crate::platform::windows::desktop_drawer::on_display_change();
                 if let Ok(guard) = TRAY_CTX.lock() {
                     if let Some(ref ctx) = *guard {
                         (ctx.wake_fn)();
@@ -720,7 +781,9 @@ mod imp {
             }
             WM_HOTKEY => {
                 let mask = REGISTERED_HOTKEY_MASK.load(Ordering::Acquire);
-                if let Some(act) = resolve_hotkey_action(wparam as i32, mask) {
+                if wparam as i32 == HOTKEY_ID_DRAWER && (mask & HOTKEY_BIT_DRAWER) != 0 {
+                    crate::platform::windows::desktop_drawer::toggle_drawer_on_thread();
+                } else if let Some(act) = resolve_hotkey_action(wparam as i32, mask) {
                     dispatch_tray_action(act);
                 }
                 0
@@ -870,7 +933,7 @@ pub use imp::{
 #[cfg(windows)]
 pub use imp::{
     post_taskbar_sync_message, set_tray_language, set_tray_portable, take_display_changed,
-    update_tray_hotkeys, SystemTrayGuard,
+    tray_window_handle, update_drawer_hotkey, update_tray_hotkeys, SystemTrayGuard,
 };
 
 #[cfg(test)]
@@ -943,7 +1006,7 @@ mod tests {
                 }
             },
         );
-        assert_eq!(unreg, vec![2001, 2002, 2003]);
+        assert_eq!(unreg, vec![2001, 2002, 2003, 2004]);
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].0, HOTKEY_PAUSE);
         assert_eq!(resolve_hotkey_action(2001, mask), None);
@@ -962,7 +1025,7 @@ mod tests {
         let mut unreg2 = Vec::new();
         let (mask_empty, errs_empty) =
             sync_hotkeys_with_ops(&empty, |id| unreg2.push(id), |_, _| Ok(()));
-        assert_eq!(unreg2, vec![2001, 2002, 2003]);
+        assert_eq!(unreg2, vec![2001, 2002, 2003, 2004]);
         assert_eq!(mask_empty, 0);
         assert!(errs_empty.is_empty());
         assert_eq!(resolve_hotkey_action(2002, mask_empty), None);

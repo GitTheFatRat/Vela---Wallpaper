@@ -1,5 +1,7 @@
 use eframe::egui;
-use vela_core::config::{DisplayMode, FitMode, PauseMode, RendererBackend, TaskbarStyle};
+use vela_core::config::{
+    DisplayMode, DrawerEdge, FitMode, PauseMode, RendererBackend, TaskbarStyle,
+};
 use vela_core::i18n::Catalog;
 
 use crate::state::{NavPage, UiState};
@@ -195,6 +197,61 @@ fn show_displays(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
     });
 
     show_taskbar_section(ui, state, palette);
+    show_desktop_drawer_section(ui, state, palette);
+}
+
+fn show_desktop_drawer_section(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.colored_label(
+        palette.text_primary,
+        egui::RichText::new(state.catalog.t("drawer.title")).strong(),
+    );
+    ui.add_space(4.0);
+    ui.checkbox(
+        &mut state.settings.drawer_enabled,
+        state.catalog.t("drawer.enabled"),
+    );
+    if !state.settings.drawer_enabled {
+        ui.colored_label(
+            palette.text_muted,
+            egui::RichText::new(state.catalog.t("drawer.description")).size(11.0),
+        );
+        return;
+    }
+    ui.checkbox(
+        &mut state.settings.drawer_hide_native_icons,
+        state.catalog.t("drawer.hide_native_icons"),
+    );
+    ui.colored_label(
+        palette.text_muted,
+        egui::RichText::new(state.catalog.t("drawer.hide_icons_hint")).size(11.0),
+    );
+    ui.add_space(4.0);
+    egui::ComboBox::from_label(state.catalog.t("drawer.edge"))
+        .selected_text(state.catalog.t(state.settings.drawer_edge.i18n_key()))
+        .show_ui(ui, |ui| {
+            for edge in DrawerEdge::ALL {
+                let lbl = state.catalog.t(edge.i18n_key());
+                ui.selectable_value(&mut state.settings.drawer_edge, edge, lbl);
+            }
+        });
+    ui.checkbox(
+        &mut state.settings.drawer_show_edge_handle,
+        state.catalog.t("drawer.show_edge_handle"),
+    );
+    ui.checkbox(
+        &mut state.settings.drawer_include_recycle_bin,
+        state.catalog.t("drawer.include_recycle_bin"),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(state.catalog.t("drawer.hotkey"));
+        ui.add(egui::TextEdit::singleline(&mut state.settings.drawer_hotkey).desired_width(140.0));
+    });
+    ui.colored_label(
+        palette.text_muted,
+        egui::RichText::new(state.catalog.t("drawer.hotkey_hint")).size(11.0),
+    );
 }
 
 fn show_taskbar_section(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {

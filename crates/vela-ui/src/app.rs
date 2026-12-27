@@ -57,6 +57,7 @@ impl eframe::App for VelaUiApp {
         self.state.poll_optimize_progress();
         self.state.poll_upscale_progress();
         self.state.poll_update_check();
+        self.state.poll_update_download();
         self.state.poll_remote_catalog();
         self.state.poll_thumbnails();
         if self
@@ -77,6 +78,7 @@ impl eframe::App for VelaUiApp {
             || self.state.boost_meta_rx.is_some()
             || self.state.optimize_running
             || self.state.update_check_running
+            || self.state.update_download_running
             || self.state.remote_catalog_fetching
             || self.state.is_remote_catalog_install_busy()
             || self.state.is_remote_catalog_preview_busy()

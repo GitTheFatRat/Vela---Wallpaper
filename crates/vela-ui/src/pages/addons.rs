@@ -7,6 +7,7 @@ use vela_core::boost::{
 use vela_core::i18n::Catalog;
 use vela_core::package::PackageKind;
 use vela_core::progress::{format_duration_compact, format_rate_fps, EtaStatus};
+use vela_core::upscale::{plan_scale_dimensions, ScaleDirection, UpscaleModel};
 
 use crate::state::UiState;
 use crate::theme::{Palette, RADIUS_CARD};
@@ -415,6 +416,15 @@ fn show_boost_target_and_plan(
     ui.horizontal_wrapped(|ui| {
         ui.label(state.catalog.t("addons.target_fps_label"));
         let is_custom = matches!(state.boost_target_mode, TargetFpsMode::Custom(_));
+        if ui
+            .selectable_label(
+                state.boost_target_mode == TargetFpsMode::Off,
+                state.catalog.t("upscale.target_off"),
+            )
+            .clicked()
+        {
+            state.boost_target_mode = TargetFpsMode::Off;
+        }
         for (label, mode) in [
             ("x2", TargetFpsMode::X2),
             ("x4", TargetFpsMode::X4),
@@ -473,6 +483,80 @@ fn show_boost_target_and_plan(
     );
 }
 
+fn tier_direction(src_dims: (u32, u32), res: BoostOutputResolution) -> Option<ScaleDirection> {
+    let target = res.as_upscale_target()?;
+    plan_scale_dimensions(src_dims.0, src_dims.1, target)
+        .ok()
+        .flatten()
+        .map(|d| d.direction)
+}
+
+fn show_boost_resolution_tiers(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    src_dims: (u32, u32),
+    palette: Palette,
+) {
+    let has_known_dims = state
+        .boost_video_meta
+        .as_ref()
+        .and_then(|m| m.meta.as_ref().ok())
+        .is_some()
+        || state
+            .boost_video_path
+            .as_ref()
+            .and_then(|p| {
+                state
+                    .library
+                    .entries
+                    .iter()
+                    .find(|e| &e.source_path == p)
+                    .and_then(|e| e.width.zip(e.height))
+            })
+            .is_some();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(state.catalog.t("addons.output_res_label"));
+        let source_badge = state.catalog.t("upscale.source_badge");
+        for res in BoostOutputResolution::ALL_TIERS {
+            let is_same =
+                has_known_dims && tier_direction(src_dims, res) == Some(ScaleDirection::Same);
+            let label = if is_same {
+                format!("{} ({source_badge})", state.catalog.t(res.i18n_key()))
+            } else {
+                state.catalog.t(res.i18n_key()).to_string()
+            };
+            if ui
+                .add_enabled(
+                    !is_same,
+                    egui::Button::selectable(state.boost_output_res == res, label),
+                )
+                .clicked()
+            {
+                state.boost_output_res = res;
+            }
+        }
+    });
+    if let Some(dir) = tier_direction(src_dims, state.boost_output_res) {
+        let (key, color) = match dir {
+            ScaleDirection::Upscale => ("upscale.mode_upscale", palette.accent),
+            ScaleDirection::Downscale => ("upscale.mode_downscale", palette.success),
+            ScaleDirection::Same => ("upscale.same_resolution_hint", palette.text_muted),
+        };
+        ui.add_space(4.0);
+        ui.colored_label(color, egui::RichText::new(state.catalog.t(key)).size(11.0));
+        if dir == ScaleDirection::Upscale {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(state.catalog.t("upscale.style"));
+                for model in UpscaleModel::ALL {
+                    let lbl = state.catalog.t(model.i18n_key());
+                    ui.radio_value(&mut state.upscale_model, model, lbl);
+                }
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_boost_options_and_estimate(
     ui: &mut egui::Ui,
@@ -486,26 +570,7 @@ fn show_boost_options_and_estimate(
     palette: Palette,
 ) {
     ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(state.catalog.t("addons.output_res_label"));
-        let w = display_dims.0.to_string();
-        let h = display_dims.1.to_string();
-        let match_label = state
-            .catalog
-            .t_args("addons.res_match_display_fmt", &[("w", &w), ("h", &h)]);
-        let src_label = state.catalog.t("addons.res_source");
-        ui.radio_value(
-            &mut state.boost_output_res,
-            BoostOutputResolution::MatchDisplay,
-            match_label,
-        );
-        ui.radio_value(
-            &mut state.boost_output_res,
-            BoostOutputResolution::Source,
-            src_label,
-        );
-    });
-
+    show_boost_resolution_tiers(ui, state, src_dims, palette);
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         ui.label(state.catalog.t("addons.sharpen_label"));
@@ -516,7 +581,6 @@ fn show_boost_options_and_estimate(
         ui.radio_value(&mut state.boost_sharpen, BoostSharpen::Light, light_label);
         ui.radio_value(&mut state.boost_sharpen, BoostSharpen::Medium, med_label);
     });
-
     show_boost_plan_summary(
         ui,
         state,
@@ -528,6 +592,45 @@ fn show_boost_options_and_estimate(
         supports_n,
         palette,
     );
+}
+
+fn show_boost_plan_disk_row(
+    ui: &mut egui::Ui,
+    state: &UiState,
+    est_bytes: u64,
+    duration_secs: u64,
+    palette: Palette,
+) {
+    let est_gb = est_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let secs = duration_secs.to_string();
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(
+            palette.text_muted,
+            state
+                .catalog
+                .t_args("addons.est_temp_space_fmt", &[("secs", &secs)]),
+        );
+        ui.monospace(format!("{est_gb:.2} GB"));
+        if let Some(free) = state.boost_free_disk_bytes {
+            let free_gb = free as f64 / (1024.0 * 1024.0 * 1024.0);
+            ui.colored_label(
+                palette.text_muted,
+                state.catalog.t("addons.disk_free_label"),
+            );
+            ui.monospace(format!("{free_gb:.1} GB"));
+        }
+    });
+    if !has_sufficient_disk(state.boost_free_disk_bytes, est_bytes) {
+        let free_gb = state.boost_free_disk_bytes.unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
+        let msg = state.catalog.t_args(
+            "addons.boost_disk_insufficient",
+            &[
+                ("need_gb", &format!("{est_gb:.2}")),
+                ("free_gb", &format!("{free_gb:.2}")),
+            ],
+        );
+        ui.colored_label(palette.danger, msg);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -570,51 +673,28 @@ fn show_boost_plan_summary(
                 "2^k + fps"
             };
             ui.horizontal_wrapped(|ui| {
-                ui.monospace(format!(
-                    "{} -> {} fps ({:.1}x)",
-                    plan.source_fps, plan.target_fps, plan.ratio
-                ));
-                ui.colored_label(
-                    palette.text_muted,
-                    format!(
-                        "| {}: {} ({mode_tag})",
-                        state.catalog.t("addons.model_label"),
-                        plan.model_name
-                    ),
-                );
-            });
-            let est_bytes = estimate_boost_plan_disk_bytes(&plan);
-            let est_gb = est_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            let secs = duration_secs.to_string();
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(
-                    palette.text_muted,
-                    state
-                        .catalog
-                        .t_args("addons.est_temp_space_fmt", &[("secs", &secs)]),
-                );
-                ui.monospace(format!("{est_gb:.2} GB"));
-                if let Some(free) = state.boost_free_disk_bytes {
-                    let free_gb = free as f64 / (1024.0 * 1024.0 * 1024.0);
+                if plan.rife_passes == 0 {
+                    ui.monospace(format!(
+                        "{}x{} -> {}x{}",
+                        src_dims.0, src_dims.1, plan.output_size.0, plan.output_size.1
+                    ));
+                } else {
+                    ui.monospace(format!(
+                        "{} -> {} fps ({:.1}x)",
+                        plan.source_fps, plan.target_fps, plan.ratio
+                    ));
                     ui.colored_label(
                         palette.text_muted,
-                        state.catalog.t("addons.disk_free_label"),
+                        format!(
+                            "| {}: {} ({mode_tag})",
+                            state.catalog.t("addons.model_label"),
+                            plan.model_name
+                        ),
                     );
-                    ui.monospace(format!("{free_gb:.1} GB"));
                 }
             });
-            if !has_sufficient_disk(state.boost_free_disk_bytes, est_bytes) {
-                let free_gb =
-                    state.boost_free_disk_bytes.unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
-                let msg = state.catalog.t_args(
-                    "addons.boost_disk_insufficient",
-                    &[
-                        ("need_gb", &format!("{est_gb:.2}")),
-                        ("free_gb", &format!("{free_gb:.2}")),
-                    ],
-                );
-                ui.colored_label(palette.danger, msg);
-            }
+            let est_bytes = estimate_boost_plan_disk_bytes(&plan);
+            show_boost_plan_disk_row(ui, state, est_bytes, duration_secs, palette);
             for warn in plan.warnings {
                 ui.colored_label(palette.warning, warn);
             }
@@ -646,89 +726,7 @@ pub fn format_eta_suffix(catalog: &Catalog, status: EtaStatus) -> String {
     }
 }
 
-fn show_boost_actions_and_progress(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
-    let source_fps = state
-        .boost_video_meta
-        .as_ref()
-        .and_then(|m| m.meta.as_ref().ok().map(|v| v.1))
-        .or_else(|| {
-            state.boost_video_path.as_ref().and_then(|p| {
-                state
-                    .library
-                    .entries
-                    .iter()
-                    .find(|e| &e.source_path == p)
-                    .map(|e| e.default_fps)
-            })
-        })
-        .unwrap_or(25);
-    let (src_dims, duration_secs) = active_boost_source_dims_and_secs(state);
-    let (model_name, supports_n) = select_best_rife_model(&state.installed_rife_models());
-    let plan_ok = compute_boost_plan(
-        src_dims.0,
-        src_dims.1,
-        source_fps,
-        duration_secs,
-        state.boost_target_mode,
-        state.boost_output_res,
-        state.detected_display_size,
-        supports_n,
-        &model_name,
-        state.detected_is_igpu,
-        state.detected_vram_mb,
-    )
-    .ok();
-    let disk_ok = plan_ok.as_ref().is_some_and(|p| {
-        has_sufficient_disk(
-            state.boost_free_disk_bytes,
-            estimate_boost_plan_disk_bytes(p),
-        )
-    });
-    let meta_ok = !matches!(
-        state.boost_video_meta.as_ref().map(|m| &m.meta),
-        Some(Err(_))
-    );
-    let addons_ready = state.addons_ready_for_boost();
-    let has_video = state.boost_video_path.is_some();
-    let is_running = matches!(state.boost_job.state, BoostJobState::Running { .. });
-    let busy = state.is_boost_worker_busy();
-    let can_start = addons_ready
-        && has_video
-        && plan_ok.is_some()
-        && disk_ok
-        && meta_ok
-        && !is_running
-        && !busy;
-
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                can_start,
-                egui::Button::new(state.catalog.t("addons.boost_start")),
-            )
-            .clicked()
-        {
-            state.start_boost_job();
-        }
-        if is_running && ui.button(state.catalog.t("addons.cancel")).clicked() {
-            state.cancel_boost_job();
-        }
-    });
-
-    if !addons_ready {
-        ui.add_space(4.0);
-        ui.colored_label(
-            palette.warning,
-            state.catalog.t("addons.boost_requires_addons"),
-        );
-    } else if !has_video {
-        ui.add_space(4.0);
-        ui.colored_label(
-            palette.text_secondary,
-            state.catalog.t("addons.boost_select_video"),
-        );
-    }
-
+fn show_boost_job_status(ui: &mut egui::Ui, state: &UiState, palette: Palette) {
     match state.boost_job.state.clone() {
         BoostJobState::Running { progress, stage } => {
             ui.add_space(8.0);
@@ -769,13 +767,105 @@ fn show_boost_actions_and_progress(ui: &mut egui::Ui, state: &mut UiState, palet
         }
         BoostJobState::Idle => {}
     }
-
     if let Some(ref warning) = state.boost_warning {
         if !matches!(state.boost_job.state, BoostJobState::Failed { .. }) {
             ui.add_space(6.0);
             ui.colored_label(palette.warning, warning);
         }
     }
+}
+
+fn current_boost_source_fps(state: &UiState) -> u32 {
+    state
+        .boost_video_meta
+        .as_ref()
+        .and_then(|m| m.meta.as_ref().ok().map(|v| v.1))
+        .or_else(|| {
+            state.boost_video_path.as_ref().and_then(|p| {
+                state
+                    .library
+                    .entries
+                    .iter()
+                    .find(|e| &e.source_path == p)
+                    .map(|e| e.default_fps)
+            })
+        })
+        .unwrap_or(25)
+}
+
+fn show_boost_actions_and_progress(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {
+    let source_fps = current_boost_source_fps(state);
+    let (src_dims, duration_secs) = active_boost_source_dims_and_secs(state);
+    let (model_name, supports_n) = select_best_rife_model(&state.installed_rife_models());
+    let plan_ok = compute_boost_plan(
+        src_dims.0,
+        src_dims.1,
+        source_fps,
+        duration_secs,
+        state.boost_target_mode,
+        state.boost_output_res,
+        state.detected_display_size,
+        supports_n,
+        &model_name,
+        state.detected_is_igpu,
+        state.detected_vram_mb,
+    )
+    .ok();
+    let disk_ok = plan_ok.as_ref().is_some_and(|p| {
+        has_sufficient_disk(
+            state.boost_free_disk_bytes,
+            estimate_boost_plan_disk_bytes(p),
+        )
+    });
+    let meta_ok = !matches!(
+        state.boost_video_meta.as_ref().map(|m| &m.meta),
+        Some(Err(_))
+    );
+    let scale_dir = plan_ok.as_ref().map(|p| p.scale_direction);
+    let fps_enabled = state.boost_target_mode.is_enabled();
+    let addons_ready = state.addons_ready_for_boost_plan(fps_enabled, scale_dir);
+    let has_video = state.boost_video_path.is_some();
+    let is_running = matches!(state.boost_job.state, BoostJobState::Running { .. });
+    let busy = state.is_boost_worker_busy();
+    let can_start = addons_ready
+        && has_video
+        && plan_ok.is_some()
+        && disk_ok
+        && meta_ok
+        && !is_running
+        && !busy;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                can_start,
+                egui::Button::new(state.catalog.t("addons.boost_start")),
+            )
+            .clicked()
+        {
+            state.start_boost_job();
+        }
+        if is_running && ui.button(state.catalog.t("addons.cancel")).clicked() {
+            state.cancel_boost_job();
+        }
+    });
+    if !addons_ready {
+        let req_key = if !fps_enabled && scale_dir == Some(ScaleDirection::Downscale) {
+            "upscale.requires_ffmpeg"
+        } else if !fps_enabled && scale_dir == Some(ScaleDirection::Upscale) {
+            "upscale.requires_tools"
+        } else {
+            "addons.boost_requires_addons"
+        };
+        ui.add_space(4.0);
+        ui.colored_label(palette.warning, state.catalog.t(req_key));
+    } else if !has_video {
+        ui.add_space(4.0);
+        ui.colored_label(
+            palette.text_secondary,
+            state.catalog.t("addons.boost_select_video"),
+        );
+    }
+    show_boost_job_status(ui, state, palette);
 }
 
 fn show_cache_card(ui: &mut egui::Ui, state: &mut UiState, palette: Palette) {

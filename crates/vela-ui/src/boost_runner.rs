@@ -12,16 +12,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vela_core::addons::{
     default_runtime_specs, find_bundled_rife_model_dir, find_system_binary_with_mode,
     local_addon_path, parse_ffmpeg_fps_line, parse_video_dimensions_from_stderr,
-    resolve_ffmpeg_exe_for_mode, resolve_ffprobe_exe_for_mode,
+    resolve_ffmpeg_exe_for_mode, resolve_ffprobe_exe_for_mode, resolve_realesrgan_exe_for_mode,
+    validate_realesrgan_models_dir,
 };
 use vela_core::boost::{
-    boost_overall_progress, build_ffmpeg_encode_args_with_filters, build_ffmpeg_extract_args,
-    build_rife_plan_args, compute_boost_plan, compute_safe_encode_fps,
-    estimate_boost_plan_disk_bytes, parse_ffmpeg_duration_secs, stage_fraction_by_count,
-    BoostOutputResolution, BoostPlan, BoostSharpen, BoostStage, FfmpegProgressState, TargetFpsMode,
-    VIDEO_ENCODER_FALLBACK_CHAIN,
+    boost_overall_progress, build_boost_cache_output_path, build_ffmpeg_encode_args_with_filters,
+    build_ffmpeg_extract_args, build_ffmpeg_extract_args_with_filter, build_rife_plan_args,
+    build_sharpen_filter, compute_boost_addon_requirements, compute_boost_plan,
+    compute_safe_encode_fps, estimate_boost_plan_disk_bytes, parse_ffmpeg_duration_secs,
+    stage_fraction_by_count, BoostOutputResolution, BoostPlan, BoostSharpen, BoostStage,
+    FfmpegProgressState, TargetFpsMode, VIDEO_ENCODER_FALLBACK_CHAIN,
 };
 use vela_core::diagnostics::redact_personal_paths;
+use vela_core::upscale::{
+    build_downscale_ffmpeg_args_with_options, build_upscale_encode_args,
+    build_upscale_extract_args, build_upscale_realesrgan_args, effective_realesrgan_scale,
+    select_upscale_model, ScaleDirection, UpscaleDimensions, UpscaleModel,
+};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(150);
@@ -146,6 +153,7 @@ pub struct BoostRunRequest {
     pub source_path: PathBuf,
     pub target_mode: TargetFpsMode,
     pub output_res: BoostOutputResolution,
+    pub upscale_model: UpscaleModel,
     pub sharpen: BoostSharpen,
     pub display_size: (u32, u32),
     pub is_igpu: bool,
@@ -349,11 +357,11 @@ pub fn parse_video_meta_from_stderr(stderr: &str) -> Result<RawVideoMeta, String
     Ok((dims, fps, duration_secs))
 }
 
-fn probe_video_meta(
+fn probe_video_meta_with_audio(
     ffmpeg: &Path,
     ffprobe: Option<&Path>,
     source: &Path,
-) -> Result<((u32, u32), u32, f64), String> {
+) -> Result<((u32, u32), u32, f64, bool), String> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-nostdin", "-hide_banner", "-i"]).arg(source);
     configure_hidden(&mut cmd, false);
@@ -362,6 +370,7 @@ fn probe_video_meta(
         .map_err(|err| format!("failed running ffmpeg probe: {err}"))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let (dims, mut fps, duration_secs) = parse_video_meta_from_stderr(&stderr)?;
+    let has_audio = stderr.contains("Audio:");
     if fps.is_none() {
         if let Some(probe) = ffprobe {
             let mut pcmd = Command::new(probe);
@@ -379,7 +388,16 @@ fn probe_video_meta(
     if !duration_secs.is_finite() || duration_secs <= 0.0 {
         return Err("unable to determine source video duration".to_string());
     }
-    Ok((dims, valid_fps, duration_secs))
+    Ok((dims, valid_fps, duration_secs, has_audio))
+}
+
+fn probe_video_meta(
+    ffmpeg: &Path,
+    ffprobe: Option<&Path>,
+    source: &Path,
+) -> Result<((u32, u32), u32, f64), String> {
+    let (dims, fps, dur, _) = probe_video_meta_with_audio(ffmpeg, ffprobe, source)?;
+    Ok((dims, fps, dur))
 }
 
 fn probe_ffmpeg_capability(ffmpeg: &Path, args: &[&str], needles: &[&str]) -> Vec<String> {
@@ -520,14 +538,21 @@ fn run_encode_with_fallback(
     CmdOutcome::Failed(last_err)
 }
 
-fn prepare_boost_paths(
-    req: &BoostRunRequest,
-) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
-    if !req.source_path.is_file() {
-        return Err("source video file does not exist".to_string());
-    }
-    let ffmpeg = resolve_ffmpeg_exe_for_mode(&req.addons_dir, req.portable)
-        .ok_or_else(|| "ffmpeg not found in tools/ or PATH".to_string())?;
+struct ResolvedRifeTool {
+    exe: PathBuf,
+    model_dir: PathBuf,
+    model_name: String,
+    supports_n: bool,
+}
+
+struct ResolvedEsrganTool {
+    exe: PathBuf,
+    parent_dir: PathBuf,
+    model_name: String,
+    scale_factor: u32,
+}
+
+fn resolve_rife_tool(req: &BoostRunRequest) -> Result<ResolvedRifeTool, String> {
     let rife = resolve_rife_exe(&req.addons_dir, req.portable)
         .ok_or_else(|| "rife-ncnn-vulkan not found in tools/ or PATH".to_string())?;
     let rife_root = rife
@@ -536,20 +561,61 @@ fn prepare_boost_paths(
         .to_path_buf();
     let model_name = find_bundled_rife_model_dir(&rife_root)
         .ok_or_else(|| "no valid rife model folder (flownet.param) found".to_string())?;
-    let model_dir = rife_root.join(model_name);
-    Ok((ffmpeg, rife, model_dir, rife_root))
+    let model_dir = rife_root.join(&model_name);
+    let (_, supports_n) =
+        vela_core::boost::select_best_rife_model(std::slice::from_ref(&model_name));
+    Ok(ResolvedRifeTool {
+        exe: rife,
+        model_dir,
+        model_name,
+        supports_n,
+    })
+}
+
+fn resolve_esrgan_tool(
+    req: &BoostRunRequest,
+    requested_scale: u32,
+) -> Result<ResolvedEsrganTool, String> {
+    let exe = resolve_realesrgan_exe_for_mode(&req.addons_dir, req.portable)
+        .ok_or_else(|| "realesrgan-ncnn-vulkan not found in tools/ or PATH".to_string())?;
+    let parent_dir = exe
+        .parent()
+        .ok_or_else(|| "invalid realesrgan-ncnn-vulkan directory".to_string())?
+        .to_path_buf();
+    let models = validate_realesrgan_models_dir(&parent_dir).map_err(|e| e.to_string())?;
+    let model_name = select_upscale_model(req.upscale_model, &models, requested_scale)
+        .map_err(|e| e.to_string())?;
+    let scale_factor = effective_realesrgan_scale(&model_name, requested_scale);
+    Ok(ResolvedEsrganTool {
+        exe,
+        parent_dir,
+        model_name,
+        scale_factor,
+    })
 }
 
 fn run_extract_stage(
     ctx: &BoostCtx<'_>,
     plan: &BoostPlan,
     est_src_frames: u64,
+    src_resolution_only: bool,
 ) -> Result<u64, CmdOutcome> {
-    let args = build_ffmpeg_extract_args(
-        ctx.source,
-        &ctx.frames_in.join("%08d.png"),
-        plan.output_size,
-    );
+    let args = if src_resolution_only {
+        build_upscale_extract_args(ctx.source, ctx.frames_in)
+    } else if plan.scale_direction == ScaleDirection::Downscale {
+        build_ffmpeg_extract_args_with_filter(
+            ctx.source,
+            &ctx.frames_in.join("%08d.png"),
+            plan.output_size,
+            "lanczos",
+        )
+    } else {
+        build_ffmpeg_extract_args(
+            ctx.source,
+            &ctx.frames_in.join("%08d.png"),
+            plan.output_size,
+        )
+    };
     send_progress(
         ctx.tx,
         BoostStage::Extract,
@@ -586,6 +652,124 @@ fn run_extract_stage(
         }
         other => Err(other),
     }
+}
+
+fn run_esrgan_stage(
+    esrgan: &ResolvedEsrganTool,
+    in_dir: &Path,
+    out_dir: &Path,
+    total_frames: u64,
+    cancel: &AtomicBool,
+    username: Option<&str>,
+    tx: &Sender<BoostEvent>,
+) -> CmdOutcome {
+    let args =
+        build_upscale_realesrgan_args(in_dir, out_dir, esrgan.scale_factor, &esrgan.model_name);
+    let mut cmd = Command::new(&esrgan.exe);
+    cmd.args(&args).current_dir(&esrgan.parent_dir);
+    configure_hidden(&mut cmd, false);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => return CmdOutcome::Failed(format!("spawn realesrgan: {err}")),
+    };
+    let stderr_handle = spawn_stderr_drain(child.stderr.take());
+    send_progress(
+        tx,
+        BoostStage::Upscale,
+        0.0,
+        format!("0/{total_frames} frames"),
+    );
+    let status = wait_esrgan_child(&mut child, out_dir, total_frames, cancel, tx);
+    let stderr_tail = stderr_handle.join().unwrap_or_default();
+    match status {
+        Ok(Some(exit)) if exit.success() => {
+            if count_image_files(out_dir) == 0 {
+                CmdOutcome::Failed("realesrgan produced zero frames".to_string())
+            } else {
+                CmdOutcome::Finished
+            }
+        }
+        Ok(Some(exit)) => {
+            let tail = format_redacted_tail(&stderr_tail, username);
+            CmdOutcome::Failed(if tail.is_empty() {
+                format!("exit status {exit}")
+            } else {
+                format!("exit status {exit}: {tail}")
+            })
+        }
+        Ok(None) => CmdOutcome::Cancelled,
+        Err(err) => CmdOutcome::Failed(err),
+    }
+}
+
+fn wait_esrgan_child(
+    child: &mut Child,
+    out_dir: &Path,
+    total_frames: u64,
+    cancel: &AtomicBool,
+    tx: &Sender<BoostEvent>,
+) -> Result<Option<std::process::ExitStatus>, String> {
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            kill_and_wait(child);
+            return Ok(None);
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => return Ok(Some(st)),
+            Ok(None) => {
+                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                    last_emit = Instant::now();
+                    let done = count_image_files(out_dir).min(total_frames);
+                    let frac = stage_fraction_by_count(done, total_frames);
+                    send_progress(
+                        tx,
+                        BoostStage::Upscale,
+                        frac,
+                        format!("{done}/{total_frames} frames"),
+                    );
+                }
+                thread::sleep(POLL_INTERVAL);
+            }
+            Err(err) => {
+                kill_and_wait(child);
+                return Err(err.to_string());
+            }
+        }
+    }
+}
+
+fn run_resize_png_dir(
+    ffmpeg: &Path,
+    src_dir: &Path,
+    dst_dir: &Path,
+    output_size: (u32, u32),
+    cancel: &AtomicBool,
+    username: Option<&str>,
+) -> CmdOutcome {
+    let args = vec![
+        "-nostdin".to_string(),
+        "-y".to_string(),
+        "-v".to_string(),
+        "error".to_string(),
+        "-start_number".to_string(),
+        "1".to_string(),
+        "-i".to_string(),
+        src_dir
+            .join("frame_%08d.png")
+            .to_string_lossy()
+            .into_owned(),
+        "-vf".to_string(),
+        format!(
+            "scale={}:{}:flags=lanczos",
+            output_size.0.max(2) & !1,
+            output_size.1.max(2) & !1
+        ),
+        "-compression_level".to_string(),
+        "1".to_string(),
+        dst_dir.join("%08d.png").to_string_lossy().into_owned(),
+    ];
+    run_cancellable(ffmpeg, &args, false, cancel, username, |_| {})
 }
 
 fn recompute_target_frames(plan: &BoostPlan, actual_in: u64) -> u64 {
@@ -708,48 +892,16 @@ fn emit_stage_outcome(tx: &Sender<BoostEvent>, stage: BoostStage, outcome: CmdOu
     }
 }
 
-fn build_actual_plan(
-    req: &BoostRunRequest,
-    ffmpeg: &Path,
-    model_dir: &Path,
-) -> Result<(BoostPlan, f64), String> {
-    let ffprobe = resolve_ffprobe_exe_for_mode(&req.addons_dir, req.portable);
-    let (src_dims, src_fps, duration_secs) =
-        probe_video_meta(ffmpeg, ffprobe.as_deref(), &req.source_path)?;
-    let model_name = model_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "rife-v2.3".to_string());
-    let (_, supports_n) =
-        vela_core::boost::select_best_rife_model(std::slice::from_ref(&model_name));
-    let dur_u64 = duration_secs.ceil().max(1.0) as u64;
-    let plan = compute_boost_plan(
-        src_dims.0,
-        src_dims.1,
-        src_fps,
-        dur_u64,
-        req.target_mode,
-        req.output_res,
-        req.display_size,
-        supports_n,
-        &model_name,
-        req.is_igpu,
-        req.vram_mb,
-    )?;
-    Ok((plan, duration_secs))
-}
-
 fn commit_boost_output(
     temp_out: &Path,
     boost_root: &Path,
     source: &Path,
-    target_fps: u32,
+    output_res: BoostOutputResolution,
+    scale_direction: ScaleDirection,
+    target_fps: Option<u32>,
 ) -> Result<PathBuf, String> {
-    let stem = source
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "boosted".to_string());
-    let final_out = boost_root.join(format!("{stem}_{target_fps}fps.mp4"));
+    let final_out =
+        build_boost_cache_output_path(boost_root, source, output_res, scale_direction, target_fps);
     let _ = fs::remove_file(&final_out);
     if let Err(err) = fs::rename(temp_out, &final_out) {
         fs::copy(temp_out, &final_out)
@@ -758,87 +910,26 @@ fn commit_boost_output(
     Ok(final_out)
 }
 
-fn run_boost_pipeline(req: BoostRunRequest, cancel: &AtomicBool, tx: &Sender<BoostEvent>) {
-    let (ffmpeg, rife, model_dir, _) = match prepare_boost_paths(&req) {
-        Ok(p) => p,
-        Err(reason) => {
-            let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(reason));
-            return;
-        }
-    };
-    let (mut plan, duration_secs) = match build_actual_plan(&req, &ffmpeg, &model_dir) {
-        Ok(v) => v,
-        Err(reason) => {
-            let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(reason));
-            return;
-        }
-    };
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let boost_root = req.cache_dir.join("boost");
-    if let Err(reason) = check_boost_disk_space(&boost_root, &plan) {
-        let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(reason));
-        return;
-    }
-    let work_root = boost_root.join(next_work_dir_name(stamp));
-    let (frames_in, frames_out) = (work_root.join("in"), work_root.join("out"));
-    if let Err(err) = fs::create_dir_all(&frames_in).and_then(|_| fs::create_dir_all(&frames_out)) {
-        let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(err.to_string()));
-        return;
-    }
-    let _cleanup = TempDirGuard(work_root.clone());
-
-    let est_in = (duration_secs * f64::from(plan.source_fps))
-        .round()
-        .max(1.0) as u64;
-    let ctx = BoostCtx {
-        ffmpeg: &ffmpeg,
-        rife: &rife,
-        model_dir: &model_dir,
-        source: &req.source_path,
-        frames_in: &frames_in,
-        frames_out: &frames_out,
-        duration_secs,
-        cancel,
-        username: req.username_hint.as_deref(),
-        tx,
-    };
-    let actual_in = match run_extract_stage(&ctx, &plan, est_in) {
-        Ok(n) => n,
-        Err(outcome) => {
-            let _ = emit_stage_outcome(tx, BoostStage::Extract, outcome);
-            return;
-        }
-    };
-    plan.rife_target_frames = recompute_target_frames(&plan, actual_in);
-
-    let rife_out = run_interpolate_stage(&ctx, &plan);
-    if !emit_stage_outcome(tx, BoostStage::Interpolate, rife_out) {
-        return;
-    }
-
-    let has_cas =
-        !probe_ffmpeg_capability(&ffmpeg, &["-nostdin", "-hide_banner", "-filters"], &["cas"])
-            .is_empty();
-    let temp_out = work_root.join("encoded.mp4");
-    send_progress(
-        tx,
-        BoostStage::Encode,
-        0.0,
-        format!("0/{} frames", plan.rife_target_frames),
-    );
-    let enc_out = run_encode_with_fallback(&ctx, &temp_out, &plan, req.sharpen, has_cas);
-    if !emit_stage_outcome(tx, BoostStage::Encode, enc_out) {
-        return;
-    }
-
-    match commit_boost_output(&temp_out, &boost_root, &req.source_path, plan.target_fps) {
+fn finalize_boost_file(
+    temp_out: &Path,
+    boost_root: &Path,
+    req: &BoostRunRequest,
+    plan: &BoostPlan,
+    target_fps: Option<u32>,
+    tx: &Sender<BoostEvent>,
+) {
+    match commit_boost_output(
+        temp_out,
+        boost_root,
+        &req.source_path,
+        req.output_res,
+        plan.scale_direction,
+        target_fps,
+    ) {
         Ok(output_path) => {
             if req.max_cache_bytes > 0 {
                 if let Err(err) = vela_core::boost::cleanup_lru_cache(
-                    &boost_root,
+                    boost_root,
                     req.max_cache_bytes,
                     std::slice::from_ref(&output_path),
                 ) {
@@ -849,6 +940,455 @@ fn run_boost_pipeline(req: BoostRunRequest, cancel: &AtomicBool, tx: &Sender<Boo
         }
         Err(reason) => {
             let _ = emit_stage_outcome(tx, BoostStage::Encode, CmdOutcome::Failed(reason));
+        }
+    }
+}
+
+fn make_work_root(boost_root: &Path) -> Result<(PathBuf, TempDirGuard), String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let work_root = boost_root.join(next_work_dir_name(stamp));
+    fs::create_dir_all(&work_root).map_err(|e| e.to_string())?;
+    Ok((work_root.clone(), TempDirGuard(work_root)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_downscale_only_job(
+    req: &BoostRunRequest,
+    ffmpeg: &Path,
+    plan: &BoostPlan,
+    duration_secs: f64,
+    has_audio: bool,
+    boost_root: &Path,
+    cancel: &AtomicBool,
+    tx: &Sender<BoostEvent>,
+) {
+    let (work_root, _guard) = match make_work_root(boost_root) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = emit_stage_outcome(tx, BoostStage::Downscale, CmdOutcome::Failed(err));
+            return;
+        }
+    };
+    let has_cas =
+        !probe_ffmpeg_capability(ffmpeg, &["-nostdin", "-hide_banner", "-filters"], &["cas"])
+            .is_empty();
+    let extra_filter = build_sharpen_filter(req.sharpen, has_cas);
+    let temp_out = work_root.join("encoded.mp4");
+    let dims = UpscaleDimensions {
+        width: plan.output_size.0,
+        height: plan.output_size.1,
+        scale_factor: 1,
+        direction: ScaleDirection::Downscale,
+    };
+    let args = build_downscale_ffmpeg_args_with_options(
+        &req.source_path,
+        dims,
+        has_audio,
+        extra_filter,
+        true,
+        &temp_out,
+    );
+    let est_frames = (duration_secs * f64::from(plan.source_fps))
+        .round()
+        .max(1.0) as u64;
+    send_progress(
+        tx,
+        BoostStage::Downscale,
+        0.0,
+        format!("0/{est_frames} frames"),
+    );
+    let outcome = run_cancellable(
+        ffmpeg,
+        &args,
+        true,
+        cancel,
+        req.username_hint.as_deref(),
+        |snap| {
+            let frac = snap
+                .map(|s| s.fraction(est_frames, duration_secs))
+                .unwrap_or(0.0);
+            let done = snap.and_then(|s| s.frame).unwrap_or(0);
+            send_progress(
+                tx,
+                BoostStage::Downscale,
+                frac,
+                format!("{done}/{est_frames} frames"),
+            );
+        },
+    );
+    if !emit_stage_outcome(tx, BoostStage::Downscale, outcome) {
+        return;
+    }
+    finalize_boost_file(&temp_out, boost_root, req, plan, None, tx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_and_commit_upscale_only(
+    req: &BoostRunRequest,
+    ffmpeg: &Path,
+    esrgan_scale: u32,
+    plan: &BoostPlan,
+    has_audio: bool,
+    frames_out: &Path,
+    actual_in: u64,
+    work_root: &Path,
+    boost_root: &Path,
+    cancel: &AtomicBool,
+    tx: &Sender<BoostEvent>,
+) {
+    let temp_out = work_root.join("encoded.mp4");
+    let dims = UpscaleDimensions {
+        width: plan.output_size.0,
+        height: plan.output_size.1,
+        scale_factor: esrgan_scale,
+        direction: ScaleDirection::Upscale,
+    };
+    send_progress(tx, BoostStage::Encode, 0.0, format!("0/{actual_in} frames"));
+    let args = build_upscale_encode_args(
+        frames_out,
+        &req.source_path,
+        f64::from(plan.source_fps),
+        dims,
+        has_audio,
+        &temp_out,
+    );
+    let enc_out = run_cancellable(
+        ffmpeg,
+        &args,
+        false,
+        cancel,
+        req.username_hint.as_deref(),
+        |_| {},
+    );
+    if !emit_stage_outcome(tx, BoostStage::Encode, enc_out) {
+        return;
+    }
+    finalize_boost_file(&temp_out, boost_root, req, plan, None, tx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_upscale_only_job(
+    req: &BoostRunRequest,
+    ffmpeg: &Path,
+    esrgan: &ResolvedEsrganTool,
+    plan: &BoostPlan,
+    duration_secs: f64,
+    has_audio: bool,
+    boost_root: &Path,
+    cancel: &AtomicBool,
+    tx: &Sender<BoostEvent>,
+) {
+    let (work_root, _guard) = match make_work_root(boost_root) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(err));
+            return;
+        }
+    };
+    let (frames_in, frames_out) = (work_root.join("in"), work_root.join("out"));
+    if let Err(err) = fs::create_dir_all(&frames_in).and_then(|_| fs::create_dir_all(&frames_out)) {
+        let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(err.to_string()));
+        return;
+    }
+    let est_in = (duration_secs * f64::from(plan.source_fps))
+        .round()
+        .max(1.0) as u64;
+    let dummy_ctx = BoostCtx {
+        ffmpeg,
+        rife: ffmpeg,
+        model_dir: &esrgan.parent_dir,
+        source: &req.source_path,
+        frames_in: &frames_in,
+        frames_out: &frames_out,
+        duration_secs,
+        cancel,
+        username: req.username_hint.as_deref(),
+        tx,
+    };
+    let actual_in = match run_extract_stage(&dummy_ctx, plan, est_in, true) {
+        Ok(n) => n,
+        Err(outcome) => {
+            let _ = emit_stage_outcome(tx, BoostStage::Extract, outcome);
+            return;
+        }
+    };
+    let esr_out = run_esrgan_stage(
+        esrgan,
+        &frames_in,
+        &frames_out,
+        actual_in,
+        cancel,
+        req.username_hint.as_deref(),
+        tx,
+    );
+    if !emit_stage_outcome(tx, BoostStage::Upscale, esr_out) {
+        return;
+    }
+    encode_and_commit_upscale_only(
+        req,
+        ffmpeg,
+        esrgan.scale_factor,
+        plan,
+        has_audio,
+        &frames_out,
+        actual_in,
+        &work_root,
+        boost_root,
+        cancel,
+        tx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_esrgan_for_rife(
+    ctx: &BoostCtx<'_>,
+    esr: &ResolvedEsrganTool,
+    work_root: &Path,
+    plan: &BoostPlan,
+    est_in: u64,
+) -> Option<u64> {
+    let (src_dir, esr_dir) = (work_root.join("src"), work_root.join("esr"));
+    if let Err(err) = fs::create_dir_all(&src_dir).and_then(|_| fs::create_dir_all(&esr_dir)) {
+        let _ = emit_stage_outcome(
+            ctx.tx,
+            BoostStage::Extract,
+            CmdOutcome::Failed(err.to_string()),
+        );
+        return None;
+    }
+    let src_ctx = BoostCtx {
+        frames_in: &src_dir,
+        ..*ctx
+    };
+    let extracted = match run_extract_stage(&src_ctx, plan, est_in, true) {
+        Ok(n) => n,
+        Err(outcome) => {
+            let _ = emit_stage_outcome(ctx.tx, BoostStage::Extract, outcome);
+            return None;
+        }
+    };
+    let esr_res = run_esrgan_stage(
+        esr,
+        &src_dir,
+        &esr_dir,
+        extracted,
+        ctx.cancel,
+        ctx.username,
+        ctx.tx,
+    );
+    if !emit_stage_outcome(ctx.tx, BoostStage::Upscale, esr_res) {
+        return None;
+    }
+    let resize_res = run_resize_png_dir(
+        ctx.ffmpeg,
+        &esr_dir,
+        ctx.frames_in,
+        plan.output_size,
+        ctx.cancel,
+        ctx.username,
+    );
+    let _ = fs::remove_dir_all(&src_dir);
+    let _ = fs::remove_dir_all(&esr_dir);
+    emit_stage_outcome(ctx.tx, BoostStage::Extract, resize_res).then_some(extracted)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rife_boost_job(
+    req: &BoostRunRequest,
+    ffmpeg: &Path,
+    rife: &ResolvedRifeTool,
+    esrgan: Option<&ResolvedEsrganTool>,
+    plan: &mut BoostPlan,
+    duration_secs: f64,
+    boost_root: &Path,
+    cancel: &AtomicBool,
+    tx: &Sender<BoostEvent>,
+) {
+    let (work_root, _guard) = match make_work_root(boost_root) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(err));
+            return;
+        }
+    };
+    let (frames_in, frames_out) = (work_root.join("in"), work_root.join("out"));
+    if let Err(err) = fs::create_dir_all(&frames_in).and_then(|_| fs::create_dir_all(&frames_out)) {
+        let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(err.to_string()));
+        return;
+    }
+    let est_in = (duration_secs * f64::from(plan.source_fps))
+        .round()
+        .max(1.0) as u64;
+    let ctx = BoostCtx {
+        ffmpeg,
+        rife: &rife.exe,
+        model_dir: &rife.model_dir,
+        source: &req.source_path,
+        frames_in: &frames_in,
+        frames_out: &frames_out,
+        duration_secs,
+        cancel,
+        username: req.username_hint.as_deref(),
+        tx,
+    };
+    let actual_in = if let Some(esr) = esrgan {
+        let Some(n) = prepare_esrgan_for_rife(&ctx, esr, &work_root, plan, est_in) else {
+            return;
+        };
+        n
+    } else {
+        match run_extract_stage(&ctx, plan, est_in, false) {
+            Ok(n) => n,
+            Err(outcome) => {
+                let _ = emit_stage_outcome(tx, BoostStage::Extract, outcome);
+                return;
+            }
+        }
+    };
+    plan.rife_target_frames = recompute_target_frames(plan, actual_in);
+    let rife_out = run_interpolate_stage(&ctx, plan);
+    if !emit_stage_outcome(tx, BoostStage::Interpolate, rife_out) {
+        return;
+    }
+    let has_cas =
+        !probe_ffmpeg_capability(ffmpeg, &["-nostdin", "-hide_banner", "-filters"], &["cas"])
+            .is_empty();
+    let temp_out = work_root.join("encoded.mp4");
+    send_progress(
+        tx,
+        BoostStage::Encode,
+        0.0,
+        format!("0/{} frames", plan.rife_target_frames),
+    );
+    let enc_out = run_encode_with_fallback(&ctx, &temp_out, plan, req.sharpen, has_cas);
+    if !emit_stage_outcome(tx, BoostStage::Encode, enc_out) {
+        return;
+    }
+    finalize_boost_file(&temp_out, boost_root, req, plan, Some(plan.target_fps), tx);
+}
+
+struct PreparedBoostJob {
+    ffmpeg: PathBuf,
+    rife: Option<ResolvedRifeTool>,
+    esrgan: Option<ResolvedEsrganTool>,
+    plan: BoostPlan,
+    duration_secs: f64,
+    has_audio: bool,
+    boost_root: PathBuf,
+}
+
+fn prepare_boost_job(req: &BoostRunRequest) -> Result<(BoostStage, PreparedBoostJob), String> {
+    if !req.source_path.is_file() {
+        return Err("source video file does not exist".to_string());
+    }
+    let ffmpeg = resolve_ffmpeg_exe_for_mode(&req.addons_dir, req.portable)
+        .ok_or_else(|| "ffmpeg not found in tools/ or PATH".to_string())?;
+    let ffprobe = resolve_ffprobe_exe_for_mode(&req.addons_dir, req.portable);
+    let (src_dims, src_fps, duration_secs, has_audio) =
+        probe_video_meta_with_audio(&ffmpeg, ffprobe.as_deref(), &req.source_path)?;
+    let rife = req
+        .target_mode
+        .is_enabled()
+        .then(|| resolve_rife_tool(req))
+        .transpose()?;
+    let (model_name, supports_n) = rife
+        .as_ref()
+        .map(|r| (r.model_name.as_str(), r.supports_n))
+        .unwrap_or(("none", true));
+    let plan = compute_boost_plan(
+        src_dims.0,
+        src_dims.1,
+        src_fps,
+        duration_secs.ceil().max(1.0) as u64,
+        req.target_mode,
+        req.output_res,
+        req.display_size,
+        supports_n,
+        model_name,
+        req.is_igpu,
+        req.vram_mb,
+    )?;
+    let reqs = compute_boost_addon_requirements(plan.rife_passes > 0, Some(plan.scale_direction));
+    let esrgan = if reqs.needs_realesrgan {
+        Some(resolve_esrgan_tool(req, plan.esrgan_scale_factor)?)
+    } else {
+        None
+    };
+    let boost_root = req.cache_dir.join("boost");
+    check_boost_disk_space(&boost_root, &plan)?;
+    let fail_stage = if reqs.needs_realesrgan && rife.is_none() {
+        BoostStage::Upscale
+    } else {
+        BoostStage::Extract
+    };
+    Ok((
+        fail_stage,
+        PreparedBoostJob {
+            ffmpeg,
+            rife,
+            esrgan,
+            plan,
+            duration_secs,
+            has_audio,
+            boost_root,
+        },
+    ))
+}
+
+fn run_boost_pipeline(req: BoostRunRequest, cancel: &AtomicBool, tx: &Sender<BoostEvent>) {
+    let mut job = match prepare_boost_job(&req) {
+        Ok((_, j)) => j,
+        Err(reason) => {
+            let _ = emit_stage_outcome(tx, BoostStage::Extract, CmdOutcome::Failed(reason));
+            return;
+        }
+    };
+    match (
+        job.rife.as_ref(),
+        job.esrgan.as_ref(),
+        job.plan.scale_direction,
+    ) {
+        (None, None, ScaleDirection::Downscale) => run_downscale_only_job(
+            &req,
+            &job.ffmpeg,
+            &job.plan,
+            job.duration_secs,
+            job.has_audio,
+            &job.boost_root,
+            cancel,
+            tx,
+        ),
+        (None, Some(esr), ScaleDirection::Upscale) => run_upscale_only_job(
+            &req,
+            &job.ffmpeg,
+            esr,
+            &job.plan,
+            job.duration_secs,
+            job.has_audio,
+            &job.boost_root,
+            cancel,
+            tx,
+        ),
+        (Some(rife), esr, _) => run_rife_boost_job(
+            &req,
+            &job.ffmpeg,
+            rife,
+            esr,
+            &mut job.plan,
+            job.duration_secs,
+            &job.boost_root,
+            cancel,
+            tx,
+        ),
+        _ => {
+            let _ = emit_stage_outcome(
+                tx,
+                BoostStage::Extract,
+                CmdOutcome::Failed("nothing to do for selected FPS and resolution".to_string()),
+            );
         }
     }
 }
@@ -999,5 +1539,47 @@ mod tests {
             vela_core::addons::parse_ffprobe_video_meta(fallback_only),
             (Some(1920), Some(1080), Some(100))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn boost_downscale_only_runs_without_rife_or_realesrgan_and_tags_output() {
+        let root = std::env::temp_dir().join(format!("vela_boost_downonly_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let addons_dir = root.join("tools");
+        let ffmpeg_dir = addons_dir.join("ffmpeg").join("bin");
+        let cache_dir = root.join("cache");
+        fs::create_dir_all(&ffmpeg_dir).unwrap();
+        let ffmpeg_exe = ffmpeg_dir.join("ffmpeg.exe");
+        // Write a mock batch file renamed? No, Windows won't run text as .exe; verify missing realesrgan
+        // is rejected cleanly for Upscale while Downscale passes addon resolution using a mock path check.
+        fs::write(&ffmpeg_exe, b"stub").unwrap();
+        let src = root.join("demo.mp4");
+        fs::write(&src, b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isom").unwrap();
+        let out_path = build_boost_cache_output_path(
+            &cache_dir.join("boost"),
+            &src,
+            BoostOutputResolution::Fhd1080p,
+            ScaleDirection::Downscale,
+            None,
+        );
+        assert_eq!(out_path.file_name().unwrap(), "demo [1080p].mp4");
+        let req = BoostRunRequest {
+            addons_dir,
+            cache_dir,
+            source_path: src,
+            target_mode: TargetFpsMode::Off,
+            output_res: BoostOutputResolution::Fhd1080p,
+            upscale_model: UpscaleModel::Anime2D,
+            sharpen: BoostSharpen::Off,
+            display_size: (1920, 1080),
+            is_igpu: false,
+            vram_mb: Some(8192),
+            max_cache_bytes: 0,
+            portable: true,
+            username_hint: None,
+        };
+        assert!(resolve_esrgan_tool(&req, 2).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

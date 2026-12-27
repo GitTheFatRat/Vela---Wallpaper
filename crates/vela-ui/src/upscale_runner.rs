@@ -13,10 +13,11 @@ use vela_core::diagnostics::redact_personal_paths;
 use vela_core::library::validate_media_file_header;
 use vela_core::package::PackageKind;
 use vela_core::upscale::{
-    build_unique_upscale_output_path, build_upscale_encode_args, build_upscale_extract_args,
-    build_upscale_probe_args, build_upscale_realesrgan_args, compute_upscale_dimensions,
-    count_png_files, finalize_upscale_part, parse_upscale_probe_json, select_upscale_model,
-    validate_upscale_probe, UpscaleModel, UpscaleProgress, UpscaleTarget, UpscaleTempGuard,
+    build_downscale_ffmpeg_args, build_unique_upscale_output_path, build_upscale_encode_args,
+    build_upscale_extract_args, build_upscale_probe_args, build_upscale_realesrgan_args,
+    count_png_files, effective_realesrgan_scale, finalize_upscale_part, parse_upscale_probe_json,
+    plan_scale_dimensions, select_upscale_model, validate_upscale_probe, ScaleDirection,
+    UpscaleDimensions, UpscaleModel, UpscaleProgress, UpscaleTarget, UpscaleTempGuard,
 };
 
 use crate::boost_runner::hidden_creation_flags;
@@ -63,7 +64,7 @@ impl ChildAbortHandle {
 pub struct UpscaleTools {
     pub ffmpeg_exe: PathBuf,
     pub ffprobe_exe: PathBuf,
-    pub realesrgan_exe: PathBuf,
+    pub realesrgan_exe: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +292,7 @@ struct RunCtx<'a> {
 fn run_realesrgan_step(
     ctx: &RunCtx<'_>,
     temp: &UpscaleTempGuard,
+    realesrgan_exe: &Path,
     realesrgan_parent: &Path,
     scale: u32,
     model_name: &str,
@@ -312,7 +314,7 @@ fn run_realesrgan_step(
     );
     let esr_args = build_upscale_realesrgan_args(&temp.in_dir, &temp.out_dir, scale, model_name);
     let res = run_abortable_command(
-        &ctx.req.tools.realesrgan_exe,
+        realesrgan_exe,
         &esr_args,
         Some(realesrgan_parent),
         false,
@@ -332,24 +334,18 @@ fn emit_event(emit: &EventSink, event: UpscaleEvent) {
 }
 
 struct PlannedUpscale {
+    realesrgan_exe: PathBuf,
     realesrgan_parent: PathBuf,
     fps: f64,
-    dims: vela_core::upscale::UpscaleDimensions,
+    dims: UpscaleDimensions,
     has_audio: bool,
     model_name: String,
 }
 
-fn probe_and_plan_upscale(ctx: &RunCtx<'_>) -> Result<PlannedUpscale, UpscaleEvent> {
+fn probe_video_for_scale(
+    ctx: &RunCtx<'_>,
+) -> Result<(vela_core::upscale::UpscaleProbe, UpscaleDimensions), UpscaleEvent> {
     validate_media_file_header(&ctx.req.source_path, PackageKind::Video)
-        .map_err(|err| UpscaleEvent::Failed(err.to_string()))?;
-    let realesrgan_parent = ctx
-        .req
-        .tools
-        .realesrgan_exe
-        .parent()
-        .ok_or_else(|| UpscaleEvent::Failed("invalid realesrgan path".to_string()))?
-        .to_path_buf();
-    let models = validate_realesrgan_models_dir(&realesrgan_parent)
         .map_err(|err| UpscaleEvent::Failed(err.to_string()))?;
     let probe_args = build_upscale_probe_args(&ctx.req.source_path);
     let probe_stdout = match run_abortable_command(
@@ -367,12 +363,74 @@ fn probe_and_plan_upscale(ctx: &RunCtx<'_>) -> Result<PlannedUpscale, UpscaleEve
     };
     let probe = parse_upscale_probe_json(&String::from_utf8_lossy(&probe_stdout))
         .map_err(|err| UpscaleEvent::Failed(err.to_string()))?;
-    validate_upscale_probe(&probe).map_err(|err| UpscaleEvent::Failed(err.to_string()))?;
-    let dims = compute_upscale_dimensions(probe.width, probe.height, ctx.req.target)
+    let dims = plan_scale_dimensions(probe.width, probe.height, ctx.req.target)
+        .map_err(|err| UpscaleEvent::Failed(err.to_string()))?
+        .ok_or_else(|| UpscaleEvent::Failed("no target resolution selected".to_string()))?;
+    Ok((probe, dims))
+}
+
+fn run_downscale_and_commit(
+    ctx: &RunCtx<'_>,
+    dims: UpscaleDimensions,
+    has_audio: bool,
+) -> Result<PathBuf, UpscaleEvent> {
+    emit_event(
+        ctx.emit,
+        UpscaleEvent::Progress(UpscaleProgress::Downscaling),
+    );
+    let dest_path = build_unique_upscale_output_path(&ctx.req.source_path, ctx.req.target);
+    let part_path = dest_path.with_extension("part.mp4");
+    let mut part_guard = PartFileGuard::new(part_path.clone());
+    let args = build_downscale_ffmpeg_args(&ctx.req.source_path, dims, has_audio, &part_path);
+    match run_abortable_command(
+        &ctx.req.tools.ffmpeg_exe,
+        &args,
+        None,
+        false,
+        ctx.cancel,
+        ctx.abort_handle,
+        ctx.req.username_hint.as_deref(),
+    ) {
+        CmdResult::Finished(_) => {}
+        CmdResult::Cancelled => return Err(UpscaleEvent::Cancelled),
+        CmdResult::Failed(reason) => {
+            return Err(UpscaleEvent::Failed(format!("downscale: {reason}")))
+        }
+    }
+    if ctx.cancel.load(Ordering::Acquire) {
+        return Err(UpscaleEvent::Cancelled);
+    }
+    finalize_upscale_part(&part_path, &dest_path)
+        .map_err(|err| UpscaleEvent::Failed(err.to_string()))?;
+    part_guard.disarm();
+    emit_event(
+        ctx.emit,
+        UpscaleEvent::Progress(UpscaleProgress::Completed(dest_path.clone())),
+    );
+    Ok(dest_path)
+}
+
+fn plan_upscale_tools(
+    ctx: &RunCtx<'_>,
+    probe: &vela_core::upscale::UpscaleProbe,
+    mut dims: UpscaleDimensions,
+) -> Result<PlannedUpscale, UpscaleEvent> {
+    validate_upscale_probe(probe).map_err(|err| UpscaleEvent::Failed(err.to_string()))?;
+    let realesrgan_exe =
+        ctx.req.tools.realesrgan_exe.clone().ok_or_else(|| {
+            UpscaleEvent::Failed("realesrgan-ncnn-vulkan is required".to_string())
+        })?;
+    let realesrgan_parent = realesrgan_exe
+        .parent()
+        .ok_or_else(|| UpscaleEvent::Failed("invalid realesrgan path".to_string()))?
+        .to_path_buf();
+    let models = validate_realesrgan_models_dir(&realesrgan_parent)
         .map_err(|err| UpscaleEvent::Failed(err.to_string()))?;
     let model_name = select_upscale_model(ctx.req.style, &models, dims.scale_factor)
         .map_err(|err| UpscaleEvent::Failed(err.to_string()))?;
+    dims.scale_factor = effective_realesrgan_scale(&model_name, dims.scale_factor);
     Ok(PlannedUpscale {
+        realesrgan_exe,
         realesrgan_parent,
         fps: probe.fps,
         dims,
@@ -424,7 +482,7 @@ fn run_encode_and_commit(
     Ok(dest_path)
 }
 
-/// Runs the isolated 3-step AI upscale pipeline (`extract -> realesrgan -> encode -> commit`).
+/// Runs bidirectional scaling: direct FFmpeg Lanczos for `Downscale`, 3-step Real-ESRGAN for `Upscale`.
 pub fn execute_upscale_pipeline(
     req: UpscaleRequest,
     cancel: Arc<AtomicBool>,
@@ -438,7 +496,19 @@ pub fn execute_upscale_pipeline(
         abort_handle: &abort_handle,
         emit: &emit,
     };
-    let plan = probe_and_plan_upscale(&ctx)?;
+    let (probe, dims) = probe_video_for_scale(&ctx)?;
+    match dims.direction {
+        ScaleDirection::Same => {
+            return Err(UpscaleEvent::Failed(
+                "output resolution matches source resolution".to_string(),
+            ));
+        }
+        ScaleDirection::Downscale => {
+            return run_downscale_and_commit(&ctx, dims, probe.has_audio);
+        }
+        ScaleDirection::Upscale => {}
+    }
+    let plan = plan_upscale_tools(&ctx, &probe, dims)?;
     let temp = UpscaleTempGuard::create(&req.base_dir)
         .map_err(|err| UpscaleEvent::Failed(err.to_string()))?;
     emit_event(
@@ -470,6 +540,7 @@ pub fn execute_upscale_pipeline(
     match run_realesrgan_step(
         &ctx,
         &temp,
+        &plan.realesrgan_exe,
         &plan.realesrgan_parent,
         plan.dims.scale_factor,
         &plan.model_name,
@@ -599,8 +670,99 @@ mod tests {
         UpscaleTools {
             ffmpeg_exe,
             ffprobe_exe,
-            realesrgan_exe,
+            realesrgan_exe: Some(realesrgan_exe),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn downscale_skips_realesrgan_and_same_resolution_skips() {
+        let root = temp_dir("downscale");
+        let base_dir = root.join("base");
+        let tools_dir = root.join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        let ffprobe_exe = tools_dir.join("ffprobe.cmd");
+        fs::write(
+            &ffprobe_exe,
+            concat!(
+                "@echo off\r\n",
+                "echo {\"streams\":[{\"codec_type\":\"video\",\"width\":3840,\"height\":2160,\"r_frame_rate\":\"60/1\",\"nb_frames\":\"2\",\"duration\":\"0.033\"},{\"codec_type\":\"audio\"}]}\r\n"
+            ),
+        )
+        .unwrap();
+        let ffmpeg_exe = tools_dir.join("ffmpeg.cmd");
+        fs::write(
+            &ffmpeg_exe,
+            concat!(
+                "@echo off\r\n",
+                "set \"LAST=\"\r\n",
+                ":loop\r\n",
+                "if \"%~1\"==\"\" goto done\r\n",
+                "set \"LAST=%~1\"\r\n",
+                "shift\r\n",
+                "goto loop\r\n",
+                ":done\r\n",
+                "powershell -NoProfile -Command \"$b=New-Object byte[] 32; $b[4]=0x66; $b[5]=0x74; $b[6]=0x79; $b[7]=0x70; [IO.File]::WriteAllBytes($env:LAST,$b)\"\r\n",
+                "exit /b 0\r\n"
+            ),
+        )
+        .unwrap();
+        let src = root.join("demo.mp4");
+        write_valid_mp4(&src);
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_bg = Arc::clone(&events);
+        let out = execute_upscale_pipeline(
+            UpscaleRequest {
+                base_dir: base_dir.clone(),
+                source_path: src.clone(),
+                target: UpscaleTarget::Fhd1080p,
+                style: UpscaleModel::Anime2D,
+                tools: UpscaleTools {
+                    ffmpeg_exe: ffmpeg_exe.clone(),
+                    ffprobe_exe: ffprobe_exe.clone(),
+                    realesrgan_exe: None,
+                },
+                username_hint: None,
+            },
+            Arc::new(AtomicBool::new(false)),
+            ChildAbortHandle::default(),
+            move |ev| {
+                if let Ok(mut list) = events_bg.lock() {
+                    list.push(ev);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(out.file_name().unwrap(), "demo [1080p].mp4");
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, UpscaleEvent::Progress(UpscaleProgress::Downscaling))));
+
+        // Same resolution (3840x2160 -> 4K) skips cleanly without running tools.
+        let same_res = execute_upscale_pipeline(
+            UpscaleRequest {
+                base_dir,
+                source_path: src,
+                target: UpscaleTarget::Uhd4K,
+                style: UpscaleModel::Anime2D,
+                tools: UpscaleTools {
+                    ffmpeg_exe,
+                    ffprobe_exe,
+                    realesrgan_exe: None,
+                },
+                username_hint: None,
+            },
+            Arc::new(AtomicBool::new(false)),
+            ChildAbortHandle::default(),
+            |_| {},
+        );
+        assert!(
+            matches!(same_res, Err(UpscaleEvent::Failed(ref m)) if m.contains("matches source"))
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]

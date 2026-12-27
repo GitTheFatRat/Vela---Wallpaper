@@ -5,7 +5,9 @@ use vela_core::boost::OptimizePreset;
 use vela_core::config::FitMode;
 use vela_core::library::LibraryEntry;
 use vela_core::package::PackageKind;
-use vela_core::upscale::{UpscaleModel, UpscaleProgress, UpscaleTarget};
+use vela_core::upscale::{
+    plan_scale_dimensions, ScaleDirection, UpscaleModel, UpscaleProgress, UpscaleTarget,
+};
 
 use crate::pages::library::draw_preview_box;
 use crate::pages::settings::fit_mode_label;
@@ -321,6 +323,10 @@ fn show_upscale_progress(ui: &mut egui::Ui, state: &mut UiState, palette: Palett
             );
             (text, frac)
         }
+        Some(UpscaleProgress::Downscaling) => (
+            state.catalog.t("upscale.stage_downscaling").to_string(),
+            0.5,
+        ),
         Some(UpscaleProgress::Encoding) => {
             (state.catalog.t("upscale.stage_encoding").to_string(), 0.95)
         }
@@ -348,7 +354,16 @@ fn show_upscale_progress(ui: &mut egui::Ui, state: &mut UiState, palette: Palett
     }
 }
 
-fn show_upscale_selectors(ui: &mut egui::Ui, state: &mut UiState, palette: Palette, busy: bool) {
+fn show_upscale_selectors(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    entry: &LibraryEntry,
+    direction: Option<ScaleDirection>,
+    palette: Palette,
+    busy: bool,
+) {
+    let source_dims = entry.width.zip(entry.height);
+    let source_badge = state.catalog.t("upscale.source_badge");
     ui.colored_label(palette.text_muted, state.catalog.t("upscale.resolution"));
     ui.add_enabled_ui(!busy, |ui| {
         egui::ComboBox::from_id_salt("vela_inspector_upscale_target")
@@ -356,24 +371,48 @@ fn show_upscale_selectors(ui: &mut egui::Ui, state: &mut UiState, palette: Palet
             .selected_text(state.catalog.t(state.upscale_target.i18n_key()))
             .show_ui(ui, |ui| {
                 for target in UpscaleTarget::ALL {
-                    let label = state.catalog.t(target.i18n_key());
-                    ui.selectable_value(&mut state.upscale_target, target, label);
+                    let is_same = source_dims.is_some_and(|(w, h)| {
+                        matches!(
+                            plan_scale_dimensions(w, h, target),
+                            Ok(Some(d)) if d.direction == ScaleDirection::Same
+                        )
+                    });
+                    let base = state.catalog.t(target.i18n_key());
+                    let label = if is_same {
+                        format!("{base} ({source_badge})")
+                    } else {
+                        base.to_string()
+                    };
+                    ui.add_enabled_ui(!is_same, |ui| {
+                        ui.selectable_value(&mut state.upscale_target, target, label);
+                    });
                 }
             });
     });
-    ui.add_space(4.0);
-    ui.colored_label(palette.text_muted, state.catalog.t("upscale.style"));
-    ui.add_enabled_ui(!busy, |ui| {
-        egui::ComboBox::from_id_salt("vela_inspector_upscale_model")
-            .width(ui.available_width())
-            .selected_text(state.catalog.t(state.upscale_model.i18n_key()))
-            .show_ui(ui, |ui| {
-                for model in UpscaleModel::ALL {
-                    let label = state.catalog.t(model.i18n_key());
-                    ui.selectable_value(&mut state.upscale_model, model, label);
-                }
-            });
-    });
+    if let Some(dir) = direction {
+        let (key, color) = match dir {
+            ScaleDirection::Upscale => ("upscale.mode_upscale", palette.accent),
+            ScaleDirection::Downscale => ("upscale.mode_downscale", palette.success),
+            ScaleDirection::Same => ("upscale.same_resolution_hint", palette.text_muted),
+        };
+        ui.add_space(4.0);
+        ui.colored_label(color, egui::RichText::new(state.catalog.t(key)).size(11.0));
+    }
+    if direction != Some(ScaleDirection::Downscale) && state.upscale_target != UpscaleTarget::Off {
+        ui.add_space(4.0);
+        ui.colored_label(palette.text_muted, state.catalog.t("upscale.style"));
+        ui.add_enabled_ui(!busy, |ui| {
+            egui::ComboBox::from_id_salt("vela_inspector_upscale_model")
+                .width(ui.available_width())
+                .selected_text(state.catalog.t(state.upscale_model.i18n_key()))
+                .show_ui(ui, |ui| {
+                    for model in UpscaleModel::ALL {
+                        let label = state.catalog.t(model.i18n_key());
+                        ui.selectable_value(&mut state.upscale_model, model, label);
+                    }
+                });
+        });
+    }
     ui.add_space(4.0);
     ui.add_enabled(
         !busy,
@@ -393,6 +432,10 @@ fn show_upscale_section(
     if entry.kind != PackageKind::Video {
         return;
     }
+    let direction = state.scale_direction_for_entry(entry);
+    let is_downscale = direction == Some(ScaleDirection::Downscale);
+    let is_noop =
+        state.upscale_target == UpscaleTarget::Off || direction == Some(ScaleDirection::Same);
     let frame = egui::Frame::NONE
         .fill(palette.sidebar_bg)
         .stroke(Stroke::new(1.0, palette.border))
@@ -406,32 +449,42 @@ fn show_upscale_section(
         );
         ui.add_space(4.0);
         let busy = state.is_upscale_worker_busy();
-        show_upscale_selectors(ui, state, palette, busy);
+        show_upscale_selectors(ui, state, entry, direction, palette, busy);
         ui.add_space(6.0);
         if busy {
             show_upscale_progress(ui, state, palette);
             return;
         }
-        let tools_ready = state.is_upscale_tools_ready();
-        let btn_key = if state.upscale_auto_apply {
-            "upscale.start"
+        let tools_ready = if is_downscale {
+            state.is_ffmpeg_tools_ready()
         } else {
-            "upscale.start_only"
+            state.is_upscale_tools_ready()
+        };
+        let btn_key = match (is_downscale, state.upscale_auto_apply) {
+            (true, true) => "upscale.start_downscale",
+            (true, false) => "upscale.start_downscale_only",
+            (false, true) => "upscale.start",
+            (false, false) => "upscale.start_only",
         };
         if ui
             .add_enabled(
-                tools_ready && !entry.missing,
+                !is_noop && tools_ready && !entry.missing,
                 egui::Button::new(state.catalog.t(btn_key)),
             )
             .clicked()
         {
             state.start_video_upscale();
         }
-        if !tools_ready {
+        if !is_noop && !tools_ready {
+            let req_key = if is_downscale {
+                "upscale.requires_ffmpeg"
+            } else {
+                "upscale.requires_tools"
+            };
             ui.add_space(4.0);
             ui.colored_label(
                 palette.text_muted,
-                egui::RichText::new(state.catalog.t("upscale.requires_tools")).size(11.0),
+                egui::RichText::new(state.catalog.t(req_key)).size(11.0),
             );
             ui.add_space(2.0);
             if ui

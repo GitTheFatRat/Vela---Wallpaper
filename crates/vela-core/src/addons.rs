@@ -742,14 +742,32 @@ pub fn resolve_release_live(spec: &AddonSpec) -> Result<ResolvedReleaseAsset, Ve
     }
 }
 
+pub const MAX_APP_UPDATE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_APP_CHECKSUM_BYTES: u64 = 64 * 1024;
+
 /// Metadata returned by checking `<owner>/<repo>/releases/latest` on GitHub.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UpdateCheckResult {
     pub current_version: String,
     pub latest_tag: String,
     pub latest_version: String,
     pub html_url: String,
     pub update_available: bool,
+    pub no_releases_yet: bool,
+    pub exe_asset_name: Option<String>,
+    pub exe_download_url: Option<String>,
+    pub exe_size_bytes: u64,
+    pub checksum_download_url: Option<String>,
+}
+
+impl UpdateCheckResult {
+    /// Returns `true` when the release has both a verified `.exe` asset and checksum asset URL.
+    pub fn has_verified_binary(&self) -> bool {
+        self.update_available
+            && self.exe_asset_name.is_some()
+            && self.exe_download_url.is_some()
+            && self.checksum_download_url.is_some()
+    }
 }
 
 /// Strictly validates a GitHub repository slug in `owner/repo` form (no URL, scheme, or traversal).
@@ -937,13 +955,197 @@ pub fn parse_latest_release_update_json(
     };
     let latest_version = latest_tag.trim_start_matches(['v', 'V']).to_string();
     let update_available = !is_prerelease && is_newer_version(current_version, &latest_tag);
+    let assets = root
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let (exe_opt, checksum_url) = if update_available {
+        select_update_release_assets(assets)
+    } else {
+        (None, None)
+    };
+    let (exe_asset_name, exe_download_url, exe_size_bytes) = match exe_opt {
+        Some((name, url, size)) => (Some(name), Some(url), size),
+        None => (None, None, 0),
+    };
     Ok(UpdateCheckResult {
         current_version: current_version.trim_start_matches(['v', 'V']).to_string(),
         latest_tag,
         latest_version,
         html_url,
         update_available,
+        no_releases_yet: false,
+        exe_asset_name,
+        exe_download_url,
+        exe_size_bytes,
+        checksum_download_url: checksum_url,
     })
+}
+
+fn select_update_release_assets(
+    assets: &[serde_json::Value],
+) -> (Option<(String, String, u64)>, Option<String>) {
+    let mut preferred_exe: Option<(String, String, u64)> = None;
+    let mut fallback_exe: Option<(String, String, u64)> = None;
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(raw_url) = asset
+            .get("browser_download_url")
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let size = asset
+            .get("size")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if size == 0 || size > MAX_APP_UPDATE_BYTES {
+            continue;
+        }
+        let Ok(url) = validate_github_release_asset_url(raw_url) else {
+            continue;
+        };
+        let lower = name.trim().to_ascii_lowercase();
+        if lower == "vela.exe" {
+            preferred_exe = Some((name.trim().to_string(), url, size));
+        } else if lower == "vela-ui.exe" && fallback_exe.is_none() {
+            fallback_exe = Some((name.trim().to_string(), url, size));
+        }
+    }
+    let chosen_exe = preferred_exe.or(fallback_exe);
+    let checksum_url = chosen_exe
+        .as_ref()
+        .and_then(|(exe_name, _, _)| find_update_checksum_url(assets, exe_name));
+    (chosen_exe, checksum_url)
+}
+
+fn find_update_checksum_url(assets: &[serde_json::Value], exe_name: &str) -> Option<String> {
+    let exact_name = format!("{}.sha256", exe_name.to_ascii_lowercase());
+    let mut fallback_sums: Option<String> = None;
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(raw_url) = asset
+            .get("browser_download_url")
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let size = asset
+            .get("size")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if size > MAX_APP_CHECKSUM_BYTES {
+            continue;
+        }
+        let Ok(url) = validate_github_release_asset_url(raw_url) else {
+            continue;
+        };
+        let lower = name.trim().to_ascii_lowercase();
+        if lower == exact_name || lower == "vela.exe.sha256" {
+            return Some(url);
+        }
+        if matches!(lower.as_str(), "sha256sums.txt" | "sha256sums") && fallback_sums.is_none() {
+            fallback_sums = Some(url);
+        }
+    }
+    fallback_sums
+}
+
+/// Extracts a 64-char lowercase SHA-256 hex digest from either a single-line `.sha256` file or
+/// a multi-line `SHA256SUMS.txt` manifest matching `exe_name`.
+pub fn parse_update_checksum_sha256(text: &str, exe_name: &str) -> Option<String> {
+    let target = exe_name.trim().to_ascii_lowercase();
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for raw_line in stripped.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(name_token) = parts.next() else {
+            return Some(hash.to_ascii_lowercase());
+        };
+        let clean_name = name_token
+            .trim_start_matches('*')
+            .trim_start_matches("./")
+            .to_ascii_lowercase();
+        if clean_name == target {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Verifies the file starts with Windows PE magic bytes `MZ`.
+pub fn verify_pe_magic(path: &Path) -> Result<(), VelaError> {
+    let mut file = File::open(path).map_err(|source| VelaError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut magic = [0u8; 2];
+    let n = file.read(&mut magic).map_err(|source| VelaError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if n < 2 || magic != *b"MZ" {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: "downloaded update binary is missing PE MZ header".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut out = path.as_os_str().to_os_string();
+    out.push(suffix);
+    PathBuf::from(out)
+}
+
+/// Best-effort cleanup of `<exe>.old` and `<exe>.update.part` left by prior updates.
+pub fn cleanup_update_leftovers(exe_path: &Path) {
+    for suffix in [".old", ".update.part"] {
+        let candidate = sibling_with_suffix(exe_path, suffix);
+        let _ = fs::remove_file(candidate);
+    }
+}
+
+/// Atomically swaps `current_exe` -> `<exe>.old` and `update_exe` -> `current_exe` with rollback.
+pub fn swap_exe_with_update(current_exe: &Path, update_exe: &Path) -> Result<PathBuf, VelaError> {
+    if !update_exe.is_file() {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!("staged update binary missing: {}", update_exe.display()),
+        });
+    }
+    let old_exe = sibling_with_suffix(current_exe, ".old");
+    if old_exe.exists() {
+        fs::remove_file(&old_exe).map_err(|source| VelaError::Io {
+            path: old_exe.clone(),
+            source,
+        })?;
+    }
+    fs::rename(current_exe, &old_exe).map_err(|source| VelaError::Io {
+        path: current_exe.to_path_buf(),
+        source,
+    })?;
+    if let Err(source) = fs::rename(update_exe, current_exe) {
+        let _ = fs::rename(&old_exe, current_exe);
+        return Err(VelaError::Io {
+            path: current_exe.to_path_buf(),
+            source,
+        });
+    }
+    Ok(old_exe)
 }
 
 /// Queries GitHub Releases API over HTTPS (`NativeTls`) for the configured `owner/repo` slug.
@@ -954,8 +1156,123 @@ pub fn check_github_updates_live(
     let clean_slug = validate_github_repo_slug(repo_slug)?;
     let url = format!("https://api.github.com/repos/{clean_slug}/releases/latest");
     let agent = build_http_agent();
-    let json = fetch_text_github(&agent, &url)?;
+    let json = match fetch_text_github(&agent, &url) {
+        Ok(text) => text,
+        Err(VelaError::InvalidPackageManifest { ref reason }) if reason.contains("(404)") => {
+            return Ok(UpdateCheckResult {
+                current_version: current_version.trim_start_matches(['v', 'V']).to_string(),
+                no_releases_yet: true,
+                ..UpdateCheckResult::default()
+            });
+        }
+        Err(err) => return Err(err),
+    };
     parse_latest_release_update_json(&json, current_version)
+}
+
+/// Finalizes a downloaded `.update.part` binary: size, PE `MZ` magic, exact SHA-256, and atomic rename.
+pub fn finalize_app_update_part(
+    part_path: &Path,
+    final_path: &Path,
+    written: u64,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), VelaError> {
+    if written == 0 || written > MAX_APP_UPDATE_BYTES {
+        let _ = fs::remove_file(part_path);
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!("update size {written} must be within 1..={MAX_APP_UPDATE_BYTES}"),
+        });
+    }
+    if expected_size > 0 && written != expected_size {
+        let _ = fs::remove_file(part_path);
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!("update size mismatch: got {written} expected {expected_size}"),
+        });
+    }
+    if let Err(err) = verify_pe_magic(part_path) {
+        let _ = fs::remove_file(part_path);
+        return Err(err);
+    }
+    let actual_sha = match sha256_file_hex(part_path) {
+        Ok(hex) => hex,
+        Err(err) => {
+            let _ = fs::remove_file(part_path);
+            return Err(err);
+        }
+    };
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+        let _ = fs::remove_file(part_path);
+        return Err(VelaError::InvalidPackageManifest {
+            reason: format!("update sha256 mismatch: got {actual_sha} expected {expected_sha256}"),
+        });
+    }
+    fs::rename(part_path, final_path).map_err(|source| {
+        let _ = fs::remove_file(part_path);
+        VelaError::Io {
+            path: final_path.to_path_buf(),
+            source,
+        }
+    })
+}
+
+/// Downloads and verifies `<exe_dir>/Vela.exe.update` using HTTPS + GitHub host allowlist + SHA-256.
+pub fn download_and_verify_app_update(
+    exe_path: &Path,
+    update: &UpdateCheckResult,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, VelaError> {
+    let (Some(ref exe_name), Some(ref exe_url), Some(ref checksum_url)) = (
+        &update.exe_asset_name,
+        &update.exe_download_url,
+        &update.checksum_download_url,
+    ) else {
+        return Err(VelaError::InvalidPackageManifest {
+            reason: "release is missing executable or checksum asset".to_string(),
+        });
+    };
+    let agent = build_http_agent();
+    let mut sum_resp = execute_https_get_with_validator(
+        &agent,
+        checksum_url,
+        None,
+        &validate_github_release_asset_url,
+    )?;
+    let sum_text = read_bounded_string(
+        sum_resp.body_mut().as_reader(),
+        MAX_APP_CHECKSUM_BYTES,
+        checksum_url,
+    )?;
+    let expected_sha = parse_update_checksum_sha256(&sum_text, exe_name).ok_or_else(|| {
+        VelaError::InvalidPackageManifest {
+            reason: format!("checksum file missing valid SHA-256 for '{exe_name}'"),
+        }
+    })?;
+    let part_path = sibling_with_suffix(exe_path, ".update.part");
+    let final_path = sibling_with_suffix(exe_path, ".update");
+    let mut exe_resp = execute_https_get_with_validator(
+        &agent,
+        exe_url,
+        None,
+        &validate_github_release_asset_url,
+    )?;
+    let written = stream_body_to_part(
+        exe_resp.body_mut().as_reader(),
+        &part_path,
+        update.exe_size_bytes,
+        MAX_APP_UPDATE_BYTES,
+        cancel,
+        &mut on_progress,
+    )?;
+    finalize_app_update_part(
+        &part_path,
+        &final_path,
+        written,
+        update.exe_size_bytes,
+        &expected_sha,
+    )?;
+    Ok(final_path)
 }
 
 /// Streams an `https://` URL with custom host validator and size limit to `<dest_path>.part`.
@@ -2520,6 +2837,89 @@ mod tests {
         let empty = dir.join("no_models");
         fs::create_dir_all(&empty).unwrap();
         assert!(validate_realesrgan_models_dir(&empty).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_updater_checksum_pe_swap_rollback_and_cleanup_work() {
+        let dir = temp_dir("self_updater");
+        let sha_good = "a".repeat(64);
+        assert_eq!(
+            parse_update_checksum_sha256(&sha_good, "Vela.exe"),
+            Some(sha_good.clone())
+        );
+        let sums = format!(
+            "# comment\n{}  other.exe\n{} *./Vela.exe\n",
+            "b".repeat(64),
+            sha_good.to_ascii_uppercase()
+        );
+        assert_eq!(
+            parse_update_checksum_sha256(&sums, "Vela.exe"),
+            Some(sha_good.clone())
+        );
+        assert_eq!(parse_update_checksum_sha256("not-a-hash", "Vela.exe"), None);
+
+        let release_json = r#"{
+                "tag_name": "v9.9.9",
+                "html_url": "https://github.com/GitTheFatRat/Vela---Wallpaper/releases/tag/v9.9.9",
+                "prerelease": false,
+                "assets": [
+                    {"name":"Vela.exe","size":100,"browser_download_url":"https://github.com/GitTheFatRat/Vela---Wallpaper/releases/download/v9.9.9/Vela.exe"},
+                    {"name":"Vela.exe.sha256","size":75,"browser_download_url":"https://github.com/GitTheFatRat/Vela---Wallpaper/releases/download/v9.9.9/Vela.exe.sha256"}
+                ]
+            }"#;
+        let parsed = parse_latest_release_update_json(release_json, "0.1.0").unwrap();
+        assert!(parsed.has_verified_binary());
+        assert_eq!(parsed.exe_asset_name.as_deref(), Some("Vela.exe"));
+
+        // Reject missing MZ magic and bad SHA-256.
+        let part = dir.join("Vela.exe.update.part");
+        let final_upd = dir.join("Vela.exe.update");
+        fs::write(&part, b"NOPE_PE").unwrap();
+        assert!(finalize_app_update_part(&part, &final_upd, 7, 7, &sha_good).is_err());
+        assert!(!part.exists());
+
+        let pe_bytes = b"MZfake-pe-payload";
+        let real_sha = sha256_hex(pe_bytes);
+        fs::write(&part, pe_bytes).unwrap();
+        assert!(finalize_app_update_part(
+            &part,
+            &final_upd,
+            pe_bytes.len() as u64,
+            pe_bytes.len() as u64,
+            &"c".repeat(64)
+        )
+        .is_err());
+        assert!(!part.exists());
+
+        fs::write(&part, pe_bytes).unwrap();
+        finalize_app_update_part(
+            &part,
+            &final_upd,
+            pe_bytes.len() as u64,
+            pe_bytes.len() as u64,
+            &real_sha,
+        )
+        .unwrap();
+        assert!(final_upd.is_file());
+
+        // Swap + cleanup `.old` and `.update.part`.
+        let cur = dir.join("Vela.exe");
+        fs::write(&cur, b"MZold").unwrap();
+        let old = swap_exe_with_update(&cur, &final_upd).unwrap();
+        assert!(old.is_file());
+        assert_eq!(fs::read(&cur).unwrap(), pe_bytes);
+
+        // Failed swap (missing staged update) rolls back `.old` -> `current_exe`.
+        let missing = dir.join("does_not_exist.update");
+        assert!(swap_exe_with_update(&cur, &missing).is_err());
+        assert_eq!(fs::read(&cur).unwrap(), pe_bytes);
+
+        fs::write(dir.join("Vela.exe.update.part"), b"tmp").unwrap();
+        cleanup_update_leftovers(&cur);
+        assert!(!old.exists());
+        assert!(!dir.join("Vela.exe.update.part").exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

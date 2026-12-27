@@ -16,6 +16,7 @@ pub fn win32_register_modifiers(modifiers: u32) -> u32 {
 pub const HOTKEY_PAUSE: &str = "pause";
 pub const HOTKEY_NEXT: &str = "next";
 pub const HOTKEY_MUTE: &str = "mute";
+pub const HOTKEY_DRAWER: &str = "desktop_drawer";
 
 pub const DEFAULT_HOTKEY_PAUSE: &str = "Ctrl+Alt+P";
 pub const DEFAULT_HOTKEY_NEXT: &str = "Ctrl+Alt+Right";

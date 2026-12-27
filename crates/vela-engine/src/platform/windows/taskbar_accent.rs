@@ -357,7 +357,7 @@ mod imp {
         1
     }
 
-    fn maximized_monitors() -> HashSet<usize> {
+    pub fn maximized_monitors() -> HashSet<usize> {
         let mut set = HashSet::new();
         // SAFETY: Synchronous enumeration keeps `set` alive across all callbacks.
         unsafe {
@@ -520,8 +520,8 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    is_taskbar_effect_active, reapply_taskbar_accent, restore_all_taskbars, sync_taskbar_config,
-    TaskbarGuard,
+    is_taskbar_effect_active, maximized_monitors, reapply_taskbar_accent, restore_all_taskbars,
+    sync_taskbar_config, TaskbarGuard,
 };
 
 #[cfg(not(windows))]

@@ -54,20 +54,22 @@ fn main() -> eframe::Result {
 
     init_tracing();
     vela_core::report_core_ready("vela-ui");
+    if let Ok(exe) = std::env::current_exe() {
+        vela_core::addons::cleanup_update_leftovers(&exe);
+    }
 
-    let _instance_lock = match state::try_acquire_ui_instance_lock(
+    match state::try_acquire_ui_instance_lock(
         &state::default_app_paths().base_dir.join("vela-ui.lock"),
     ) {
-        Ok(Some(lock)) => Some(lock),
+        Ok(Some(lock)) => state::store_ui_instance_lock(lock),
         Ok(None) => {
             tracing::info!("vela-ui instance already running; exiting duplicate launch");
             return Ok(());
         }
         Err(err) => {
             tracing::warn!(%err, "failed to acquire vela-ui instance lock; continuing");
-            None
         }
-    };
+    }
 
     let mut options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
